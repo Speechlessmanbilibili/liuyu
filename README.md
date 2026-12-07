@@ -46,10 +46,18 @@ cd backend
 .\.venv\Scripts\python.exe -X utf8 -m pytest -v
 ```
 
-### 4. 启动桌面端开发模式
+### 4. 启动桌面端开发模式或编译独立可执行文件
+
+开发调试模式（自动启动 Vite 开发服务器与本地语音引擎）：
 
 ```powershell
 pnpm tauri dev
+```
+
+编译可双击直接运行的独立发行版（内嵌全部前端静态资源，输出至 `src-tauri/target/release/liuyu.exe`）：
+
+```powershell
+pnpm build:exe
 ```
 
 也可单独启动后端引擎与前端预览：
