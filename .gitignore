@@ -1,0 +1,23 @@
+# 前端与构建产物
+node_modules/
+dist/
+*.local
+
+# Tauri 与 Rust 构建缓存
+src-tauri/target/
+src-tauri/gen/
+
+# Python 虚拟环境与缓存
+backend/.venv/
+backend/__pycache__/
+backend/**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# 运行时模型权重、用户配置与日志（防止泄露个人接口密钥）
+models/
+logs/
+.env
+*.log
+config.local.toml

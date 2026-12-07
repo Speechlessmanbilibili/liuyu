@@ -1,0 +1,10 @@
+# 统一强制使用 LF 换行，避免 Windows 环境下自动转换为 CRLF
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.icns binary
+*.wav binary
+*.onnx binary
+*.gguf binary
+*.whl binary

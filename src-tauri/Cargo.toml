@@ -1,0 +1,21 @@
+[package]
+name = "liuyu"
+version = "0.1.0"
+description = "流语：液态玻璃风格桌面实时离线语音听写与大语言模型润色助手"
+authors = ["Li Yuezhe"]
+edition = "2021"
+
+[lib]
+name = "liuyu_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }

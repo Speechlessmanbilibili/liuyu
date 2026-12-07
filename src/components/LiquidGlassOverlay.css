@@ -1,0 +1,222 @@
+/* 真·物理光学 Apple Liquid Glass 液态玻璃悬浮条样式（配合 WebGL 折射着色器） */
+
+.overlay-html,
+.overlay-body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent !important;
+  overflow: hidden;
+  user-select: none;
+  font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+  text-autospace: normal;
+}
+
+.lg-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.lg-root--inline {
+  width: 100%;
+  height: 184px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+}
+
+/* 内联预览时的真实模拟桌面画布（与 WebGL 采样坐标 1:1 对齐，直观展示边缘弯曲折射） */
+.lg-preview-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* WebGL 物理光学液态玻璃折射画布 */
+.lg-webgl-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), transform 220ms cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+
+.lg-webgl-canvas--hidden {
+  opacity: 0;
+  transform: scale(0.92) translateY(8px);
+}
+
+/* 悬浮于玻璃正中的极简前景内容层（自适应深浅文字对比度） */
+.lg-hud {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 18px;
+  height: 54px;
+  box-sizing: border-box;
+  pointer-events: none;
+  transform: scale(var(--lg-hud-scale, 1));
+  transition:
+    opacity 200ms ease,
+    transform 180ms cubic-bezier(0.34, 1.4, 0.64, 1),
+    color 180ms ease;
+}
+
+.lg-hud--hidden {
+  opacity: 0;
+  transform: scale(0.92) translateY(8px);
+}
+
+/* 深色背景下：纯白清晰前景 */
+.lg-hud--dark {
+  color: rgba(255, 255, 255, 0.96);
+  --lg-sub-color: rgba(255, 255, 255, 0.72);
+  --lg-bar-color: rgba(255, 255, 255, 0.92);
+  --lg-ring-track: rgba(255, 255, 255, 0.24);
+  --lg-ring-head: rgba(255, 255, 255, 0.95);
+  --lg-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+/* 浅色/亮白文档背景下：深炭黑高对比前景 */
+.lg-hud--light {
+  color: rgba(15, 23, 42, 0.92);
+  --lg-sub-color: rgba(15, 23, 42, 0.62);
+  --lg-bar-color: rgba(15, 23, 42, 0.84);
+  --lg-ring-track: rgba(15, 23, 42, 0.16);
+  --lg-ring-head: rgba(15, 23, 42, 0.88);
+  --lg-text-shadow: 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+/* 左侧极简状态指示器（克制小红点 / 极细转圈 / 利落勾选，绝不用笨重大光球） */
+.lg-indicator {
+  width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.lg-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ff3b30;
+  box-shadow: 0 0 0 3px rgba(255, 59, 48, 0.22);
+  animation: lg-dot-pulse 1.4s ease-in-out infinite;
+}
+
+.lg-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.75px solid var(--lg-ring-track);
+  border-top-color: var(--lg-ring-head);
+  animation: lg-rotate 0.8s linear infinite;
+}
+
+.lg-done-mark {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #10b981;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lg-err-mark {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 7 根极简纤细声波柱（随实时人声频谱柔顺跳动） */
+.lg-eq {
+  display: flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 22px;
+  flex-shrink: 0;
+}
+
+.lg-eq-bar {
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--lg-bar-color);
+  transition: height 75ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 文案区 */
+.lg-copy {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  max-width: 215px;
+}
+
+.lg-copy-main {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  text-shadow: var(--lg-text-shadow);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lg-copy-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--lg-sub-color);
+  text-shadow: var(--lg-text-shadow);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes lg-dot-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 2px rgba(255, 59, 48, 0.24);
+  }
+  50% {
+    transform: scale(1.16);
+    box-shadow: 0 0 0 5px rgba(255, 59, 48, 0.1);
+  }
+}
+
+@keyframes lg-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
