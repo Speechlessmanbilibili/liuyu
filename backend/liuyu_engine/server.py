@@ -21,7 +21,6 @@ from pydantic import BaseModel
 
 from . import __version__
 from .audio_capture import list_input_devices
-from .backdrop_capture import capture_overlay_backdrop
 from .config import ConfigManager, get_app_data_dir, get_config_path
 from .pipeline import DictationPipeline
 from .stt_engine import download_model_from_mirror
@@ -137,12 +136,6 @@ def create_app() -> FastAPI:
     async def get_devices() -> dict[str, Any]:
         return {"devices": list_input_devices()}
 
-    @app.get("/api/overlay/backdrop")
-    async def get_overlay_backdrop() -> dict[str, Any]:
-        """实时采样浮窗正下方真实桌面画面与平均亮度，供 WebGL 液态玻璃折射着色器使用。"""
-        data = await asyncio.to_thread(capture_overlay_backdrop)
-        return data or {"data_url": "", "luma": 0.25, "is_light": False}
-
     @app.post("/api/model/load")
     async def load_model() -> dict[str, Any]:
         ok = await asyncio.to_thread(pipeline.stt.ensure_loaded)
@@ -214,7 +207,7 @@ def create_app() -> FastAPI:
                     "type": "dictation.state",
                     "phase": "recording",
                     "label": "正在聆听",
-                    "detail": "代码与技术 · 液态玻璃动效预览",
+                    "detail": "代码与技术",
                     "show_overlay": True,
                 }
             )
@@ -233,8 +226,8 @@ def create_app() -> FastAPI:
                 {
                     "type": "dictation.state",
                     "phase": "polishing",
-                    "label": "大模型润色中",
-                    "detail": "保留英文原词与 x.x 小数格式",
+                    "label": "润色中",
+                    "detail": "代码与技术",
                     "preview_text": "升级到 v2.3.1，保留 three 与 FastAPI 原词",
                     "show_overlay": True,
                 }
@@ -245,7 +238,7 @@ def create_app() -> FastAPI:
                 {
                     "type": "dictation.state",
                     "phase": "done",
-                    "label": "已润色上屏",
+                    "label": "已上屏",
                     "detail": "演示完成",
                     "preview_text": "升级到 v2.3.1，保留 three 与 FastAPI 原词",
                     "mode": "cloud_llm",

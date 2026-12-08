@@ -128,14 +128,13 @@ fn spawn_engine_if_needed(app: &AppHandle, state: &EngineProcessState) -> Result
     Ok("已启动本地语音引擎".to_string())
 }
 
-/// Windows 专有扩展样式：使液态玻璃浮窗永不抢占输入焦点、不出现在 Alt+Tab、支持鼠标穿透，
-/// 并开启 WDA_EXCLUDEFROMCAPTURE，使底层桌面像素采样自动穿透浮窗以实现真实光学折射
+/// Windows 专有扩展样式：使灵动墨囊悬浮窗永不抢占输入焦点、不出现在 Alt+Tab 且支持鼠标穿透
 #[cfg(windows)]
 fn apply_overlay_win32_style(window: &WebviewWindow) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
-        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
     };
 
     if let Ok(hwnd) = window.hwnd() {
@@ -148,7 +147,6 @@ fn apply_overlay_win32_style(window: &WebviewWindow) {
                 | (WS_EX_TOPMOST as isize)
                 | (WS_EX_TRANSPARENT as isize);
             SetWindowLongPtrW(raw_hwnd, GWL_EXSTYLE, desired);
-            let _ = SetWindowDisplayAffinity(raw_hwnd, WDA_EXCLUDEFROMCAPTURE);
             SetWindowPos(
                 raw_hwnd,
                 HWND_TOPMOST,
@@ -190,7 +188,7 @@ fn position_overlay_bottom_center(window: &WebviewWindow) {
         let scale = monitor.scale_factor();
         let win_size = window
             .outer_size()
-            .unwrap_or(tauri::PhysicalSize::new((420.0 * scale) as u32, (124.0 * scale) as u32));
+            .unwrap_or(tauri::PhysicalSize::new((360.0 * scale) as u32, (88.0 * scale) as u32));
 
         let x = mon_pos.x + ((mon_size.width as i32 - win_size.width as i32) / 2);
         let margin = (OVERLAY_BOTTOM_MARGIN_PX as f64 * scale) as i32;

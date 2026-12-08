@@ -30,7 +30,7 @@ import {
   triggerOverlayDemo,
   updateEngineConfig,
 } from "./api/engine";
-import { LiquidGlassOverlay, type PreviewBackdropScene } from "./components/LiquidGlassOverlay";
+import { DynamicPillOverlay } from "./components/DynamicPillOverlay";
 import type {
   AudioDevice,
   DictationPhase,
@@ -102,9 +102,9 @@ export function App() {
   const [snapshot, setSnapshot] = useState<EngineSnapshot | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [overlayState, setOverlayState] = useState<OverlayState>(INITIAL_OVERLAY);
-  const [previewScene, setPreviewScene] = useState<PreviewBackdropScene>("wallpaper");
-  const [rms, setRms] = useState(0.3);
-  const [bands, setBands] = useState<number[]>([0.2, 0.34, 0.62, 0.84, 0.72, 0.56, 0.4, 0.28, 0.18]);
+  const [previewTone, setPreviewTone] = useState<"light" | "dark">("light");
+  const [rms, setRms] = useState(0);
+  const [bands, setBands] = useState<number[]>(new Array<number>(9).fill(0));
   const [downloadProg, setDownloadProg] = useState<DownloadProgress | null>(null);
   const [toast, setToast] = useState("");
   const [showKey, setShowKey] = useState(false);
@@ -397,14 +397,17 @@ export function App() {
           </div>
           {snapshot?.stt.gpu.has_nvidia_gpu && (
             <div className="sidebar-meta">
-              {snapshot.stt.gpu.gpu_name} · {Math.round(snapshot.stt.gpu.vram_mb / 1024)} GB
+              {snapshot.stt.gpu.gpu_name.replace("NVIDIA GeForce ", "")} · {Math.round(snapshot.stt.gpu.vram_mb / 1024)} GB
             </div>
           )}
           <div className="sidebar-meta">
             {snapshot?.stt.loaded
-              ? `${formatEngineLabel(snapshot.stt.active_engine)} · ${snapshot.stt.active_provider}`
+              ? `${formatEngineLabel(snapshot.stt.active_engine)}`
               : "等待加载模型"}
           </div>
+          {snapshot?.stt.loaded && (
+            <div className="sidebar-meta">{snapshot.stt.active_provider}</div>
+          )}
         </div>
       </aside>
 
@@ -481,7 +484,7 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="section-label">悬浮窗效果预览</div>
+                  <div className="section-label">悬浮状态条</div>
                   <div className="panel panel-pad">
                     <div
                       style={{
@@ -493,39 +496,31 @@ export function App() {
                       }}
                     >
                       <div className="row-desc" style={{ margin: 0 }}>
-                        切换模拟桌面背景，查看液态玻璃边缘折射与深浅文字自适应效果
+                        声波由麦克风实时频谱经物理弹簧逐帧计算，点击“开始听写”或“预览浮窗”可即时联动
                       </div>
                       <div className="segmented">
                         <button
                           type="button"
-                          className={`seg-btn ${previewScene === "wallpaper" ? "seg-btn--active" : ""}`}
-                          onClick={() => setPreviewScene("wallpaper")}
+                          className={`seg-btn ${previewTone === "light" ? "seg-btn--active" : ""}`}
+                          onClick={() => setPreviewTone("light")}
                         >
-                          彩色壁纸
+                          浅色衬底
                         </button>
                         <button
                           type="button"
-                          className={`seg-btn ${previewScene === "light_doc" ? "seg-btn--active" : ""}`}
-                          onClick={() => setPreviewScene("light_doc")}
+                          className={`seg-btn ${previewTone === "dark" ? "seg-btn--active" : ""}`}
+                          onClick={() => setPreviewTone("dark")}
                         >
-                          亮白文档
-                        </button>
-                        <button
-                          type="button"
-                          className={`seg-btn ${previewScene === "dark_code" ? "seg-btn--active" : ""}`}
-                          onClick={() => setPreviewScene("dark_code")}
-                        >
-                          深色代码
+                          深色衬底
                         </button>
                       </div>
                     </div>
 
-                    <LiquidGlassOverlay
+                    <DynamicPillOverlay
                       state={overlayState}
                       rms={rms}
                       bands={bands}
-                      inlinePreview
-                      previewScene={previewScene}
+                      inlineTone={previewTone}
                     />
                   </div>
 
@@ -1229,8 +1224,8 @@ export function App() {
 
                     <div className="setting-row">
                       <div className="row-info">
-                        <div className="row-title">显示液态玻璃悬浮条</div>
-                        <div className="row-desc">置顶透明显示且不抢占当前输入框焦点。</div>
+                        <div className="row-title">显示桌面悬浮条</div>
+                        <div className="row-desc">置顶显示灵动墨囊且不抢占当前输入框焦点。</div>
                       </div>
                       <Switch
                         checked={config.show_overlay}
