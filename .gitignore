@@ -1,24 +1,19 @@
-# 前端与构建产物
-node_modules/
+# Rust 构建产物与缓存
+target/
+
+# 本地打包生成的安装包输出目录
 dist/
-*.local
 
-# Tauri 与 Rust 构建缓存
-src-tauri/target/
-src-tauri/gen/
-
-# Python 虚拟环境与缓存
-backend/.venv/
-backend/__pycache__/
-backend/**/__pycache__/
-*.egg-info/
-*.pyc
-*.pyo
-.pytest_cache/
-
-# 运行时模型权重、用户配置与日志（防止泄露个人接口密钥）
+# 运行时模型权重、个人配置、临时备份与日志（防止泄露接口密钥）
 models/
+.liuyu/
 logs/
 .env
+.env.*
 *.log
+*.local
+*.onnx
+*.tar.bz2
+*.toml.bak
+*.toml.tmp
 config.local.toml
