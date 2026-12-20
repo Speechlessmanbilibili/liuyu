@@ -17,7 +17,7 @@ fn main() {
             let mut res = winres::WindowsResource::new();
             res.set_icon(ico.to_string_lossy().as_ref());
             res.set("ProductName", "流语");
-            res.set("FileDescription", "流语：原生实时离线语音听写助手");
+            res.set("FileDescription", "流语：原生语音听写与润色助手");
             if let Err(err) = res.compile() {
                 println!("cargo:warning=嵌入 Windows 图标资源失败：{}", err);
             }

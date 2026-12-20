@@ -11,6 +11,7 @@
 mod audio;
 mod config;
 mod context;
+mod gemini_stt;
 mod hotkeys;
 mod injector;
 mod llm;
@@ -49,7 +50,7 @@ fn main() {
         None => return,
     };
 
-    // 2. 启动纯 Rust 听写核心管线（内部异步预热千问 Qwen3-ASR 0.6B 与全局快捷键钩子）
+    // 2. 启动纯 Rust 听写核心管线（按配置启动 Gemini 原生听写或后台预热本地千问引擎，并安装全局快捷键钩子）
     let (pipeline, ui_rx) = match DictationPipeline::create() {
         Ok(pair) => pair,
         Err(err) => {

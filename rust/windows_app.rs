@@ -698,7 +698,7 @@ pub fn create_system_tray(
         .map_err(|e| format!("添加托盘退出项失败：{}", e))?;
 
     let tray = TrayIconBuilder::new()
-        .with_tooltip("流语 — 本地极速语音听写")
+        .with_tooltip("流语 — 原生语音听写助手")
         .with_menu(Box::new(menu))
         .with_icon(icon)
         .build()

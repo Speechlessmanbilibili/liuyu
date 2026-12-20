@@ -16,7 +16,9 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 
-use crate::config::{LiuyuConfig, ProfileConfig, ANTI_DOMESTICATION_RULES, LIGHT_FIX_PROMPT};
+use crate::config::{
+    resolve_gemini_api_key, LiuyuConfig, ProfileConfig, ANTI_DOMESTICATION_RULES, LIGHT_FIX_PROMPT,
+};
 use crate::sherpa::{get_models_root_dir, has_qwen3_files, QWEN3_ASR_ARCHIVE_URL};
 use crate::text_norm::{apply_offline_lexicon, count_text_units, normalize_chinese_numbers};
 
@@ -44,6 +46,14 @@ pub struct DownloadProgress {
     pub total_bytes: u64,
     pub percent: f32,
     pub message: String,
+}
+
+fn has_effective_cloud_key(cfg: &LiuyuConfig) -> bool {
+    if cfg.llm_provider == "gemini" {
+        resolve_gemini_api_key(&cfg.llm_api_key).is_available()
+    } else {
+        !cfg.llm_api_key.trim().is_empty()
+    }
 }
 
 /// 智能拼接 OpenAI 兼容接口地址，正确兼容 /v1、/v3、/v4、/v1beta/openai 等版本后缀
@@ -318,11 +328,10 @@ fn build_system_prompt(cfg: &LiuyuConfig, profile: &ProfileConfig) -> String {
         prompt.push_str(ANTI_DOMESTICATION_RULES);
     }
 
-    let hotwords: Vec<&str> = cfg
-        .hotwords
+    let effective_hw = cfg.effective_qwen_hotwords();
+    let hotwords: Vec<&str> = effective_hw
         .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+        .map(|s| s.as_str())
         .take(60)
         .collect();
     if !hotwords.is_empty() {
@@ -384,8 +393,9 @@ impl LlmPolisher {
         }
 
         // 1. 先执行词表专有名词纠正与可选的克制中文数字规整（不改写原意，AI 环境同样受益）
+        let effective_hw = cfg.effective_qwen_hotwords();
         let mut prepared =
-            apply_offline_lexicon(trimmed, &cfg.hotwords, &cfg.word_replacements);
+            apply_offline_lexicon(trimmed, &effective_hw, &cfg.word_replacements);
         if cfg.enable_local_number_norm {
             prepared = normalize_chinese_numbers(&prepared);
         }
@@ -459,7 +469,7 @@ impl LlmPolisher {
             cfg.llm_provider.as_str(),
             "openai_compatible" | "deepseek" | "gemini" | "anthropic"
         );
-        let has_key = !cfg.llm_api_key.trim().is_empty();
+        let has_key = has_effective_cloud_key(cfg);
 
         if !primary_needs_key || has_key {
             match self
@@ -545,7 +555,7 @@ impl LlmPolisher {
             cfg.llm_provider.as_str(),
             "openai_compatible" | "deepseek" | "gemini" | "anthropic"
         );
-        let has_key = !cfg.llm_api_key.trim().is_empty();
+        let has_key = has_effective_cloud_key(cfg);
         let can_use_primary = !primary_needs_key || has_key;
         let can_use_local_fallback =
             primary_needs_key && cfg.offline_fallback_mode == "local_llm_then_raw";
@@ -900,23 +910,31 @@ impl LlmPolisher {
         temperature: f32,
     ) -> Result<String, String> {
         let model = if cfg.llm_model.trim().is_empty() {
-            "gemini-2.5-flash"
+            "gemini-3.5-flash-lite"
         } else {
             cfg.llm_model.trim()
         };
+        let resolved_gemini_key = resolve_gemini_api_key(&cfg.llm_api_key).key;
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
             model
         );
         let wrapped_user = wrap_transcript(user_text);
         let mut gen_cfg = json!({ "temperature": temperature });
-        let mut added_thinking_budget = false;
+        let mut added_thinking_cfg = false;
+        let lower_model = model.to_ascii_lowercase();
         if json_mode {
             gen_cfg["responseMimeType"] = json!("application/json");
-            // Gemini 2.5 Flash 默认开启思考且思考额度计入 maxOutputTokens，结构化短 JSON 校准时显式关闭思考防截断
-            if model.to_ascii_lowercase().contains("gemini-2.5-flash") {
+            // 轻量结构化短 JSON 校准时显式关闭或最小化思考，防止耗尽 maxOutputTokens
+            if lower_model.contains("flash-lite") || lower_model.starts_with("gemini-3-flash") {
+                gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "minimal" });
+                added_thinking_cfg = true;
+            } else if lower_model.starts_with("gemini-2.5")
+                || lower_model.starts_with("gemini-3")
+                || lower_model.contains("flash")
+            {
                 gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
-                added_thinking_budget = true;
+                added_thinking_cfg = true;
             }
         }
         if let Some(limit) = max_tokens {
@@ -933,7 +951,7 @@ impl LlmPolisher {
             .client
             .post(&url)
             .timeout(timeout)
-            .header("x-goog-api-key", cfg.llm_api_key.trim())
+            .header("x-goog-api-key", resolved_gemini_key.as_str())
             .json(&payload)
             .send()
             .await
@@ -944,7 +962,7 @@ impl LlmPolisher {
             .await
             .map_err(|e| format!("读取Gemini响应失败：{}", e))?;
         if !status.is_success() {
-            if added_thinking_budget && status.as_u16() == 400 {
+            if added_thinking_cfg && status.as_u16() == 400 {
                 if let Some(gc) = payload["generationConfig"].as_object_mut() {
                     gc.remove("thinkingConfig");
                 }
@@ -955,7 +973,7 @@ impl LlmPolisher {
                     .client
                     .post(&url)
                     .timeout(remaining)
-                    .header("x-goog-api-key", cfg.llm_api_key.trim())
+                    .header("x-goog-api-key", resolved_gemini_key.as_str())
                     .json(&payload)
                     .send()
                     .await
@@ -1113,12 +1131,17 @@ impl LlmPolisher {
             test_cfg.llm_provider.as_str(),
             "openai_compatible" | "deepseek" | "gemini" | "anthropic"
         );
-        if needs_key && test_cfg.llm_api_key.trim().is_empty() {
+        if needs_key && !has_effective_cloud_key(&test_cfg) {
             return ConnectionTestResult {
                 ok: false,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 sample_output: String::new(),
-                error: "请先填写有效的API Key再测试连接".into(),
+                error: if test_cfg.llm_provider == "gemini" {
+                    "请填写API Key，或配置环境变量 GEMINI_API_KEY 或 GOOGLE_API_KEY 后再测试连接"
+                        .into()
+                } else {
+                    "请先填写有效的API Key再测试连接".into()
+                },
             };
         }
 

@@ -15,7 +15,11 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
 
 use crate::audio::{AudioDeviceInfo, AudioLevel};
-use crate::config::{get_config_path, LiuyuConfig};
+use crate::config::{
+    detect_gemini_env_source, get_config_path, resolve_gemini_api_key, GeminiKeySource,
+    LiuyuConfig, QWEN_BUILTIN_HOTWORDS,
+};
+use crate::gemini_stt::GEMINI_STT_MODEL_PRESETS;
 use crate::hotkeys::format_hotkey_label;
 use crate::llm::{ConnectionTestResult, DownloadProgress};
 use crate::pipeline::{DictationPipeline, DictationRecord, OverlaySnapshot, PipelinePhase};
@@ -81,6 +85,8 @@ pub struct MainWindowView {
     mic_monitoring: bool,
     testing_llm: bool,
     llm_test_result: Option<ConnectionTestResult>,
+    testing_gemini_stt: bool,
+    gemini_stt_test_result: Option<ConnectionTestResult>,
     download_progress: Option<DownloadProgress>,
     selected_profile_id: String,
     advanced_agent_open: bool,
@@ -106,7 +112,7 @@ pub struct MainWindowView {
     scroll_anim_gen: u64,
     scroll_last_frame: Option<Instant>,
 
-    // GPUI 原生文本输入框状态
+    // GPUI 原生文本输入框状态（槽位 1～9 均向焦点追踪器注册）
     llm_base_url_input: Entity<InputState>,
     llm_model_input: Entity<InputState>,
     llm_api_key_input: Entity<InputState>,
@@ -114,6 +120,8 @@ pub struct MainWindowView {
     agent_apps_input: Entity<InputState>,
     agent_keywords_input: Entity<InputState>,
     profile_prompt_input: Entity<InputState>,
+    gemini_stt_model_input: Entity<InputState>,
+    gemini_stt_api_key_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -146,6 +154,9 @@ impl MainWindowView {
             cfg.llm_model.clone()
         };
         let init_api_key = cfg.llm_api_key.clone();
+        let init_gemini_stt_model = cfg.gemini_stt_model.clone();
+        // 仅载入配置文件里已保存的手动密钥，绝不把系统环境变量明文填入输入框
+        let init_gemini_stt_key = cfg.gemini_stt_api_key.clone();
         let init_apps = cfg.agent_apps.join("\n");
         let init_kws = cfg.agent_title_keywords.join("\n");
         let init_prompt = cfg.get_profile(&selected_profile_id).prompt;
@@ -193,14 +204,66 @@ impl MainWindowView {
             st.set_value(init_prompt, window, cx);
             st
         });
+        let gemini_stt_model_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("例如 gemini-3.5-flash-lite");
+            st.set_value(init_gemini_stt_model, window, cx);
+            st
+        });
+        let gemini_stt_api_key_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("留空自动读取环境变量 GEMINI_API_KEY 或 GOOGLE_API_KEY（不落盘）")
+                .masked(true);
+            st.set_value(init_gemini_stt_key, window, cx);
+            st
+        });
 
         let sub_hw = cx.subscribe_in(&hotword_add_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.add_hotword_from_input(window, cx);
             }
         });
+        let sub_gem_model = cx.subscribe_in(
+            &gemini_stt_model_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    this.save_gemini_stt_fields(false, Some(window), cx);
+                }
+            },
+        );
+        let sub_gem_key = cx.subscribe_in(
+            &gemini_stt_api_key_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    this.save_gemini_stt_fields(false, Some(window), cx);
+                }
+                _ => {}
+            },
+        );
 
-        // 订阅全部 7 个输入框的 Focus 与 Blur 事件，以独立槽位编号上报流语自身是否正聚焦输入框（免疫切换焦点乱序）
+        let sub_llm_key = cx.subscribe_in(
+            &llm_api_key_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if this.config.llm_provider == "gemini" {
+                    match ev {
+                        InputEvent::Change => cx.notify(),
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            let draft = this.llm_api_key_input.read(cx).value().trim().to_string();
+                            if draft != this.config.llm_api_key {
+                                this.save_llm_fields(false, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        );
+
+        // 订阅全部 9 个输入框的 Focus 与 Blur 事件，以独立槽位编号上报流语自身是否正聚焦输入框（免疫切换焦点乱序）
         let self_focus_slot = pipeline.injector.self_focused_input_slot();
         let all_inputs = [
             llm_base_url_input.clone(),
@@ -210,8 +273,10 @@ impl MainWindowView {
             agent_apps_input.clone(),
             agent_keywords_input.clone(),
             profile_prompt_input.clone(),
+            gemini_stt_model_input.clone(),
+            gemini_stt_api_key_input.clone(),
         ];
-        let mut subs = vec![sub_hw];
+        let mut subs = vec![sub_hw, sub_gem_model, sub_gem_key, sub_llm_key];
         for (idx, inp) in all_inputs.into_iter().enumerate() {
             let slot_id = (idx + 1) as u64;
             let slot = Arc::clone(&self_focus_slot);
@@ -246,6 +311,8 @@ impl MainWindowView {
             mic_monitoring: false,
             testing_llm: false,
             llm_test_result: None,
+            testing_gemini_stt: false,
+            gemini_stt_test_result: None,
             download_progress: None,
             selected_profile_id,
             advanced_agent_open: true,
@@ -274,6 +341,8 @@ impl MainWindowView {
             agent_apps_input,
             agent_keywords_input,
             profile_prompt_input,
+            gemini_stt_model_input,
+            gemini_stt_api_key_input,
             _subscriptions: subs,
         };
         view.sync_status_pulse_loop(cx);
@@ -570,9 +639,10 @@ impl MainWindowView {
         }
     }
 
-    /// 仅在听写、整理或模型预热期间驱动柔和呼吸动效（测音由独立电平流驱动，待机自动停表保持 0% 后台 CPU）
+    /// 仅在听写、整理或本地模型预热期间驱动柔和呼吸动效（测音由独立电平流驱动，待机自动停表保持 0% 后台 CPU）
     fn sync_status_pulse_loop(&mut self, cx: &mut Context<Self>) {
-        let need_pulse = self.overlay.phase != PipelinePhase::Idle || self.stt_status.loading;
+        let need_pulse = self.overlay.phase != PipelinePhase::Idle
+            || (self.config.stt_engine != "gemini" && self.stt_status.loading);
         if !need_pulse {
             self.status_pulse_task = None;
             self.status_pulse_tick = 0.0;
@@ -588,8 +658,8 @@ impl MainWindowView {
                     .await;
                 let keep = weak
                     .update(cx, |view, cx| {
-                        let active =
-                            view.overlay.phase != PipelinePhase::Idle || view.stt_status.loading;
+                        let active = view.overlay.phase != PipelinePhase::Idle
+                            || (view.config.stt_engine != "gemini" && view.stt_status.loading);
                         if !active {
                             view.status_pulse_task = None;
                             return false;
@@ -733,6 +803,7 @@ impl MainWindowView {
                     "gpt-4o-mini",
                     "deepseek-chat",
                     "gemini-2.5-flash",
+                    "gemini-3.5-flash-lite",
                     "claude-3-5-haiku-latest",
                     "qwen2.5:7b",
                     "gemma3:4b",
@@ -759,7 +830,7 @@ impl MainWindowView {
                     }
                     "gemini" => {
                         if DEFAULT_MODELS.contains(&c.llm_model.as_str()) {
-                            c.llm_model = "gemini-2.5-flash".into();
+                            c.llm_model = "gemini-3.5-flash-lite".into();
                         }
                     }
                     "anthropic" => {
@@ -818,6 +889,166 @@ impl MainWindowView {
             .update(cx, |s, cx| s.set_value(next_model, window, cx));
         self.llm_test_result = None;
         cx.notify();
+    }
+
+    fn switch_stt_engine(&mut self, engine: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if engine == "gemini" {
+            "gemini"
+        } else {
+            "local_qwen"
+        };
+        if self.config.stt_engine == target && self.config.onboarding_completed {
+            return;
+        }
+        // 离开 Gemini 引擎前先保存当前输入框草稿并清理即将隐藏的槽位焦点
+        if self.config.stt_engine == "gemini" && target != "gemini" {
+            self.save_gemini_stt_fields(false, Some(window), cx);
+            self.clear_hidden_input_slots(&[8, 9], window);
+        } else if self.config.stt_engine != "gemini" && target == "gemini" {
+            self.clear_hidden_input_slots(&[1, 2, 3], window);
+        }
+        let toast = if target == "gemini" {
+            "已切换为Gemini原生音频听写（支持情绪标签，本地千问将自动卸载省内存）"
+        } else {
+            "已切换为本地离线千问模型，正在后台预热……"
+        };
+        self.mutate_config(
+            |c| {
+                c.stt_engine = target.into();
+                c.onboarding_completed = true;
+            },
+            Some(toast),
+            cx,
+        );
+        self.sync_status_pulse_loop(cx);
+    }
+
+    fn select_gemini_stt_model(&mut self, model: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let m = model.trim().to_string();
+        self.gemini_stt_model_input
+            .update(cx, |s, cx| s.set_value(m.clone(), window, cx));
+        self.mutate_config(
+            |c| c.gemini_stt_model = m,
+            Some("已更新Gemini听写模型"),
+            cx,
+        );
+        self.gemini_stt_test_result = None;
+    }
+
+    fn save_gemini_stt_fields(
+        &mut self,
+        show_toast: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_model = self
+            .gemini_stt_model_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let fell_back_default = raw_model.is_empty();
+        let model = if fell_back_default {
+            "gemini-3.5-flash-lite".to_string()
+        } else {
+            raw_model
+        };
+        if fell_back_default {
+            if let Some(win) = window {
+                let fill = model.clone();
+                self.gemini_stt_model_input
+                    .update(cx, |s, cx| s.set_value(fill, win, cx));
+            }
+        }
+        // 严格只保存输入框内的手动文本；留空即保存空字符串，绝不将环境变量值写入 config.toml
+        let manual_key = self
+            .gemini_stt_api_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        let changed =
+            self.config.gemini_stt_model != model || self.config.gemini_stt_api_key != manual_key;
+        if !changed && !show_toast {
+            return;
+        }
+        let toast = if show_toast {
+            if manual_key.is_empty() {
+                Some("已保存Gemini配置（留空将自动读取环境变量，绝不落盘保存）")
+            } else {
+                Some("已保存Gemini配置与手动密钥")
+            }
+        } else {
+            None
+        };
+        self.mutate_config(
+            |c| {
+                c.gemini_stt_model = model;
+                c.gemini_stt_api_key = manual_key;
+            },
+            toast,
+            cx,
+        );
+    }
+
+    fn trigger_test_gemini_stt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.testing_gemini_stt {
+            return;
+        }
+        self.save_gemini_stt_fields(false, Some(window), cx);
+        self.testing_gemini_stt = true;
+        self.gemini_stt_test_result = None;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<ConnectionTestResult>();
+        self.pipeline.run_test_gemini_stt(move |res| {
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |weak, cx| {
+            let res = rx.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.testing_gemini_stt = false;
+                match res {
+                    Ok(r) => view.gemini_stt_test_result = Some(r),
+                    Err(_) => {
+                        view.set_toast("Gemini测速任务意外中止，请重试", true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn gemini_key_status_info(manual_key: &str) -> (&'static str, &'static str, u32, u32) {
+        match resolve_gemini_api_key(manual_key).source {
+            GeminiKeySource::Manual => (
+                "手动密钥生效",
+                "当前使用上方手动填写的密钥；删空输入框后将自动改读环境变量",
+                ACCENT_BLUE_SOFT,
+                ACCENT_BLUE,
+            ),
+            GeminiKeySource::EnvGeminiApiKey => (
+                "已命中 GEMINI_API_KEY",
+                "输入框已留空，运行期自动读取系统环境变量 GEMINI_API_KEY（优先于 GOOGLE_API_KEY，不落盘）",
+                STATUS_GREEN_SOFT,
+                STATUS_GREEN,
+            ),
+            GeminiKeySource::EnvGoogleApiKey => (
+                "已命中 GOOGLE_API_KEY",
+                "输入框已留空且未检测到 GEMINI_API_KEY，已自动回退读取环境变量 GOOGLE_API_KEY（不落盘）",
+                STATUS_GREEN_SOFT,
+                STATUS_GREEN,
+            ),
+            GeminiKeySource::Missing => (
+                "未检测到可用密钥",
+                "输入框为空且未检测到环境变量 GEMINI_API_KEY 或 GOOGLE_API_KEY，请填写密钥或配置环境变量",
+                STATUS_RED_SOFT,
+                STATUS_RED,
+            ),
+        }
     }
 
     fn save_llm_fields(&mut self, show_toast: bool, cx: &mut Context<Self>) {
@@ -892,15 +1123,25 @@ impl MainWindowView {
             return;
         }
 
+        let is_gemini = self.config.stt_engine == "gemini";
         self.mutate_config(
             |c| {
+                let target = if is_gemini {
+                    &mut c.gemini_hotwords
+                } else {
+                    &mut c.hotwords
+                };
                 for word in parts {
-                    if !c.hotwords.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
-                        c.hotwords.push(word);
+                    if !target.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
+                        target.push(word);
                     }
                 }
             },
-            Some("已更新专有词库并将在后台同步千问热词"),
+            Some(if is_gemini {
+                "已添加到Gemini专属热词表"
+            } else {
+                "已更新千问自定义热词并将在后台同步"
+            }),
             cx,
         );
         self.hotword_add_input
@@ -908,11 +1149,20 @@ impl MainWindowView {
     }
 
     fn remove_hotword(&mut self, word: String, cx: &mut Context<Self>) {
+        let is_gemini = self.config.stt_engine == "gemini";
         self.mutate_config(
             |c| {
-                c.hotwords.retain(|w| w != &word);
+                if is_gemini {
+                    c.gemini_hotwords.retain(|w| w != &word);
+                } else {
+                    c.hotwords.retain(|w| w != &word);
+                }
             },
-            Some("已移除该词条"),
+            Some(if is_gemini {
+                "已移除该Gemini词条"
+            } else {
+                "已移除该千问自定义词条"
+            }),
             cx,
         );
     }
@@ -1016,7 +1266,7 @@ impl MainWindowView {
         let nav_items = [
             (NavTab::Dictation, "听写", "实时状态与记录"),
             (NavTab::InputHotkeys, "输入与快捷键", "按键、麦克风与浮条"),
-            (NavTab::ModelLexicon, "模型与词库", "千问引擎、润色与热词"),
+            (NavTab::ModelLexicon, "模型与词库", "听写引擎、润色与热词"),
             (NavTab::Advanced, "高级设置", "自启、AI清单与模板"),
         ];
 
@@ -1068,15 +1318,58 @@ impl MainWindowView {
             nav_list = nav_list.child(row);
         }
 
-        // 左下角本地千问引擎常驻状态卡
-        let (dot_col, stt_title, stt_sub) = if self.stt_status.loaded {
-            (STATUS_GREEN, "千问本地引擎已就绪", "Qwen3-ASR 0.6B 直连")
+        // 左下角当前听写引擎常驻状态卡（随 Gemini / 本地千问自动切换）
+        let is_gemini_engine = self.config.stt_engine == "gemini";
+        let (dot_col, stt_title, stt_sub): (u32, String, String) = if is_gemini_engine {
+            let resolved = resolve_gemini_api_key(&self.config.gemini_stt_api_key);
+            let model_name = if self.config.gemini_stt_model.trim().is_empty() {
+                "gemini-3.5-flash-lite"
+            } else {
+                self.config.gemini_stt_model.trim()
+            };
+            if resolved.is_available() {
+                let src_short = match resolved.source {
+                    GeminiKeySource::Manual => "手动密钥",
+                    GeminiKeySource::EnvGeminiApiKey => "GEMINI_API_KEY",
+                    GeminiKeySource::EnvGoogleApiKey => "GOOGLE_API_KEY",
+                    GeminiKeySource::Missing => "未配置",
+                };
+                (
+                    STATUS_GREEN,
+                    "Gemini引擎已就绪".into(),
+                    format!("{} · {}", model_name, src_short),
+                )
+            } else {
+                (
+                    STATUS_RED,
+                    "Gemini密钥未就绪".into(),
+                    "请配置环境变量或手动填写".into(),
+                )
+            }
+        } else if self.stt_status.loaded {
+            (
+                STATUS_GREEN,
+                "千问本地引擎已就绪".into(),
+                "Qwen3-ASR 0.6B 直连".into(),
+            )
         } else if self.stt_status.loading {
-            (ACCENT_BLUE, "正在预热千问引擎……", "后台加载不阻塞操作")
+            (
+                ACCENT_BLUE,
+                "正在预热千问引擎……".into(),
+                "后台加载不阻塞操作".into(),
+            )
         } else if self.stt_status.model_ready {
-            (STATUS_AMBER, "模型就绪待加载", "首次说话自动唤醒")
+            (
+                STATUS_AMBER,
+                "模型就绪待加载".into(),
+                "首次说话自动唤醒".into(),
+            )
         } else {
-            (STATUS_RED, "未检测到本地模型", "请在模型页一键下载")
+            (
+                STATUS_RED,
+                "未检测到本地模型".into(),
+                "请在模型页一键下载".into(),
+            )
         };
 
         let trigger_summary = match self.config.recording_mode.as_str() {
@@ -1090,12 +1383,13 @@ impl MainWindowView {
             ),
         };
 
-        // 侧边栏状态点在模型预热或听写进行中呈现柔和脉冲呼吸晕环
-        let pulse_alpha = if self.stt_status.loading || self.overlay.phase != PipelinePhase::Idle {
-            0.18 + 0.30 * self.status_pulse_tick.sin().abs()
-        } else {
-            0.0
-        };
+        // 侧边栏状态点在本地模型预热或听写进行中呈现柔和脉冲呼吸晕环
+        let pulse_alpha =
+            if (!is_gemini_engine && self.stt_status.loading) || self.overlay.phase != PipelinePhase::Idle {
+                0.18 + 0.30 * self.status_pulse_tick.sin().abs()
+            } else {
+                0.0
+            };
         let status_indicator = div()
             .w(px(14.0))
             .h(px(14.0))
@@ -1161,7 +1455,7 @@ impl MainWindowView {
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(rgb(TEXT_MUTED))
-                                            .child("离线语音听写"),
+                                            .child("原生语音听写"),
                                     ),
                             ),
                     )
@@ -1186,17 +1480,25 @@ impl MainWindowView {
                             .child(status_indicator)
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .child(stt_title),
+                                    .child(SharedString::from(stt_title)),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(11.0))
                             .text_color(rgb(TEXT_SECONDARY))
-                            .child(stt_sub),
+                            .child(SharedString::from(stt_sub)),
                     )
                     .child(hairline())
                     .child(
@@ -1251,7 +1553,20 @@ impl MainWindowView {
         } else {
             ""
         };
-        let hero_sub = if self.config.preserve_raw_in_agent {
+        let is_gemini_engine = self.config.stt_engine == "gemini";
+        let gemini_key_ready = resolve_gemini_api_key(&self.config.gemini_stt_api_key).is_available();
+        let hero_sub = if is_gemini_engine {
+            let emo_desc = match self.config.gemini_emotion_mode.as_str() {
+                "off" => "情绪标签已关闭",
+                "always" => "AI环境每句附带【情绪】标签",
+                _ => "AI环境明显语气自动附带【情绪】标签",
+            };
+            if self.config.preserve_raw_in_agent {
+                format!("Gemini原生听写一步直出 · {}；日常应用一步润色{}", emo_desc, clip_hint)
+            } else {
+                format!("Gemini原生听写全局一步直出 · {}{}", emo_desc, clip_hint)
+            }
+        } else if self.config.preserve_raw_in_agent {
             format!("AI环境完整保留原话；日常应用走大模型润色{}", clip_hint)
         } else {
             format!("全局统一按所选润色模式输出{}", clip_hint)
@@ -1261,6 +1576,12 @@ impl MainWindowView {
             STATUS_RED
         } else if is_proc {
             ACCENT_BLUE
+        } else if is_gemini_engine {
+            if gemini_key_ready {
+                STATUS_GREEN
+            } else {
+                STATUS_RED
+            }
         } else if self.stt_status.loaded {
             STATUS_GREEN
         } else {
@@ -1332,33 +1653,46 @@ impl MainWindowView {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            segmented_group()
-                                .child(segmented_option(
-                                    "seg-del-batch",
-                                    "说完统一进框",
-                                    delivery_mode != "streaming",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.mutate_config(
-                                            |c| c.delivery_mode = "batch".into(),
-                                            None,
-                                            cx,
-                                        );
+                        .when(is_gemini_engine, |d| {
+                            d.child(badge("Gemini原生音频", AGENT_INDIGO_SOFT, AGENT_INDIGO))
+                                .child(secondary_button(
+                                    "home-goto-model",
+                                    "引擎设置",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.switch_tab(NavTab::ModelLexicon, window, cx);
                                     }),
                                 ))
-                                .child(segmented_option(
-                                    "seg-del-stream",
-                                    "边说边进框",
-                                    delivery_mode == "streaming",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.mutate_config(
-                                            |c| c.delivery_mode = "streaming".into(),
-                                            None,
-                                            cx,
-                                        );
-                                    }),
-                                )),
-                        ),
+                        })
+                        .when(!is_gemini_engine, |d| {
+                            d.child(
+                                segmented_group()
+                                    .child(segmented_option(
+                                        "seg-del-batch",
+                                        "说完统一进框",
+                                        delivery_mode != "streaming",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.mutate_config(
+                                                |c| c.delivery_mode = "batch".into(),
+                                                None,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(segmented_option(
+                                        "seg-del-stream",
+                                        "边说边进框",
+                                        delivery_mode == "streaming",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.mutate_config(
+                                                |c| c.delivery_mode = "streaming".into(),
+                                                None,
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            )
+                        }),
                 ),
         );
 
@@ -1368,7 +1702,7 @@ impl MainWindowView {
                 self.overlay.preview_text.clone()
             } else if is_proc {
                 "正在识别并整理刚说的内容……".to_string()
-            } else if self.config.delivery_mode != "streaming" {
+            } else if self.config.delivery_mode != "streaming" || is_gemini_engine {
                 "正在聆听，结束录音后将一次性识别并进框……".to_string()
             } else {
                 "正在聆听人声……".to_string()
@@ -1695,12 +2029,15 @@ impl MainWindowView {
                 let expanded = self.expanded_raw_ids.contains(&rec_id);
 
                 let (mode_label, m_bg, m_fg) = match rec.mode.as_str() {
+                    "gemini_agent" => ("Gemini原话", AGENT_INDIGO_SOFT, AGENT_INDIGO),
+                    "gemini_daily" => ("Gemini润色", ACCENT_BLUE_SOFT, ACCENT_BLUE),
                     "agent_raw" => ("AI原话", AGENT_INDIGO_SOFT, AGENT_INDIGO),
                     "llm" => ("大模型润色", ACCENT_BLUE_SOFT, ACCENT_BLUE),
                     "local_llm" => ("本地大模型", STATUS_GREEN_SOFT, STATUS_GREEN),
                     "fallback_raw" => ("已回退原话", STATUS_AMBER_SOFT, STATUS_AMBER),
                     _ => ("原话直出", BG_SUBTLE, TEXT_SECONDARY),
                 };
+                let emotion_badge_text = rec.emotion.as_ref().map(|e| format!("【{}】", e));
 
                 let mut item = div()
                     .w_full()
@@ -1731,6 +2068,13 @@ impl MainWindowView {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(div().flex_shrink_0().child(badge(mode_label, m_bg, m_fg)))
+                                    .when_some(emotion_badge_text, |d, emo_txt| {
+                                        d.child(div().flex_shrink_0().child(badge(
+                                            emo_txt,
+                                            STATUS_AMBER_SOFT,
+                                            STATUS_AMBER,
+                                        )))
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
@@ -1810,7 +2154,8 @@ impl MainWindowView {
                     .when(
                         (rec.mode == "fallback_raw"
                             || rec.note.contains("剪贴板")
-                            || rec.note.contains("校准"))
+                            || rec.note.contains("校准")
+                            || rec.note.contains("回退"))
                             && !rec.note.is_empty(),
                         |d| {
                             let note_color = if rec.note.contains("剪贴板") {
@@ -1889,13 +2234,157 @@ impl MainWindowView {
             records_card = records_card.child(list_col);
         }
 
+        // 首次启动且未通过安装向导预选引擎时，展示轻量化双引擎二选一引导卡
+        let onboarding_card = if !self.config.onboarding_completed {
+            let env_src = detect_gemini_env_source();
+            let (env_tag, env_bg, env_fg) = match env_src {
+                GeminiKeySource::EnvGeminiApiKey => {
+                    ("已检测到 GEMINI_API_KEY", STATUS_GREEN_SOFT, STATUS_GREEN)
+                }
+                GeminiKeySource::EnvGoogleApiKey => {
+                    ("已检测到 GOOGLE_API_KEY", STATUS_GREEN_SOFT, STATUS_GREEN)
+                }
+                _ => ("需配置环境变量或手动密钥", STATUS_AMBER_SOFT, STATUS_AMBER),
+            };
+            Some(
+                card()
+                    .border_color(rgb(ACCENT_BLUE_BORDER))
+                    .bg(rgb(0xF6F8FB))
+                    .child(card_header(
+                        "欢迎使用流语 · 选择默认语音听写引擎",
+                        Some("首次选择后立即生效，日后随时可在“模型与词库”页一键切换"),
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(13.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(BG_CARD))
+                                    .border_1()
+                                    .border_color(rgb(ACCENT_BLUE_BORDER))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(TEXT_PRIMARY))
+                                                            .child("Gemini原生音频听写"),
+                                                    )
+                                                    .child(badge(env_tag, env_bg, env_fg)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .child("默认使用 gemini-3.5-flash-lite，约1秒一步出字并原生识别语气情绪，无需下载838 MB本地模型。"),
+                                            ),
+                                    )
+                                    .child(primary_button(
+                                        "onboard-pick-gemini",
+                                        "选用Gemini原生听写",
+                                        false,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_stt_engine("gemini", window, cx);
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(13.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(BG_CARD))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_LINE))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(TEXT_PRIMARY))
+                                                            .child("本地离线千问模型"),
+                                                    )
+                                                    .child(badge("纯本地离线", BG_SUBTLE, TEXT_SECONDARY)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .child("采用本地千问Qwen3-ASR 0.6B，断网可用且不上传音频，首次使用需下载约838 MB模型文件。"),
+                                            ),
+                                    )
+                                    .child(secondary_button(
+                                        "onboard-pick-qwen",
+                                        "选用本地离线千问",
+                                        false,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_stt_engine("local_qwen", window, cx);
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+
         let mut page = div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(16.0))
-            .child(hero_card);
+            .gap(px(16.0));
+        if let Some(ob) = onboarding_card {
+            page = page.child(ob);
+        }
+        page = page.child(hero_card);
         if let Some(lc) = live_card {
             page = page.child(lc);
         }
@@ -2014,7 +2503,11 @@ impl MainWindowView {
             ))
             .child(setting_row(
                 "文字进框方式",
-                "推荐“说完统一进框”：结束录音后一次性识别进框，不中途来回删改",
+                if self.config.stt_engine == "gemini" {
+                    "仅本地千问支持边说边进框，当前Gemini模式固定采用说完统一进框"
+                } else {
+                    "推荐“说完统一进框”：结束录音后一次性识别进框，不中途来回删改"
+                },
                 segmented_group()
                     .child(segmented_option(
                         "in-del-batch",
@@ -2052,7 +2545,11 @@ impl MainWindowView {
             .child(hairline())
             .child(setting_row(
                 "原话精准校准“的、地、得”",
-                "保留原话时借助已配置的大模型按编号定位仅替换用错的“的、地、得”，不增删改写其他字（无相关字时跳过请求）",
+                if self.config.stt_engine == "gemini" {
+                    "仅用于本地千问模式；Gemini原生听写已一步识别“的、地、得”无需二次请求"
+                } else {
+                    "保留原话时借助已配置的大模型按编号定位仅替换用错的“的、地、得”，不增删改写其他字（无相关字时跳过请求）"
+                },
                 apple_switch(
                     "sw-fix-de-particles",
                     self.config.fix_de_particles_with_llm,
@@ -2298,7 +2795,7 @@ impl MainWindowView {
     }
 
     fn render_tab_model_lexicon(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // 卡片 1：本地千问 Qwen3-ASR 0.6B 模型
+        let is_gemini = self.config.stt_engine == "gemini";
         let is_downloading = self.pipeline.is_downloading_model();
         let (stt_badge_label, stt_bg, stt_fg) = if self.stt_status.loaded {
             ("已加载就绪", STATUS_GREEN_SOFT, STATUS_GREEN)
@@ -2310,6 +2807,7 @@ impl MainWindowView {
             ("尚未下载", STATUS_RED_SOFT, STATUS_RED)
         };
 
+        // 卡片 1：语音听写引擎（顶部一键切换 Gemini 原生音频 / 本地离线千问）
         let mut stt_card = card().child(
             div()
                 .w_full()
@@ -2319,42 +2817,243 @@ impl MainWindowView {
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
+                .child(div().flex_1().min_w_0().child(card_header(
+                    "语音听写引擎",
+                    Some(if is_gemini {
+                        "由Gemini直接听音频一步转写，支持语气情绪标签且不占用本地千问内存"
+                    } else {
+                        "纯本地离线千问Qwen3-ASR 0.6B识别，断网可用且不上传音频"
+                    }),
+                )))
+                .child(
+                    div().flex_shrink_0().child(
+                        segmented_group()
+                            .child(segmented_option(
+                                "eng-gemini",
+                                "Gemini原生音频",
+                                is_gemini,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_stt_engine("gemini", window, cx);
+                                }),
+                            ))
+                            .child(segmented_option(
+                                "eng-local-qwen",
+                                "本地离线千问",
+                                !is_gemini,
+                                cx.listener(|this, _, window, cx| {
+                                    this.switch_stt_engine("local_qwen", window, cx);
+                                }),
+                            )),
+                    ),
+                ),
+        );
+
+        if is_gemini {
+            let cur_model = self.gemini_stt_model_input.read(cx).value().trim().to_string();
+            let live_key_draft = self
+                .gemini_stt_api_key_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            let (ks_label, ks_detail, ks_bg, ks_fg) = Self::gemini_key_status_info(&live_key_draft);
+
+            let mut model_chips = div().flex().flex_row().flex_wrap().gap(px(8.0));
+            for &(model_id, label) in GEMINI_STT_MODEL_PRESETS {
+                let selected = cur_model.eq_ignore_ascii_case(model_id);
+                let mid = model_id.to_string();
+                model_chips = model_chips.child(option_chip(
+                    SharedString::from(format!("gem-m-{}", model_id)),
+                    label,
+                    selected,
+                    cx.listener(move |this, _, window, cx| {
+                        this.select_gemini_stt_model(&mid, window, cx);
+                    }),
+                ));
+            }
+
+            let emo_mode = self.config.gemini_emotion_mode.clone();
+            let out_mode = self.config.output_mode.clone();
+
+            stt_card = stt_card
+                .child(hairline())
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(8.0))
                         .child(
                             div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child("推荐模型预设"),
+                        )
+                        .child(model_chips),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
+                                .flex_col()
+                                .gap(px(6.0))
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(TEXT_PRIMARY))
-                                        .child("本地语音模型：千问Qwen3-ASR 0.6B"),
+                                        .child("模型名称"),
                                 )
-                                .child(div().flex_shrink_0().child(badge(stt_badge_label, stt_bg, stt_fg))),
+                                .child(Input::new(&self.gemini_stt_model_input)),
                         )
                         .child(
                             div()
-                                .w_full()
+                                .flex_1()
                                 .min_w_0()
-                                .text_size(px(12.0))
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .child(SharedString::from(if self.stt_status.model_dir.is_empty() {
-                                    "纯本地离线识别，中英混说与标点表现优异".to_string()
-                                } else {
-                                    format!("模型路径：{}", self.stt_status.model_dir)
-                                })),
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child("API Key（留空自动读取环境变量）"),
+                                )
+                                .child(Input::new(&self.gemini_stt_api_key_input).mask_toggle()),
                         ),
                 )
                 .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(rgb(BG_SUBTLE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().flex_shrink_0().child(badge(ks_label, ks_bg, ks_fg)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .child(ks_detail),
+                        ),
+                )
+                .child(hairline())
+                .child(setting_row(
+                    "AI环境情绪与语气标签",
+                    "句首使用中文全角方括号标注（如“【无奈】”），推荐仅在明显情绪或语气时标注",
+                    segmented_group()
+                        .child(segmented_option(
+                            "emo-non-neutral",
+                            "仅明显情绪",
+                            emo_mode != "always" && emo_mode != "off",
+                            cx.listener(|this, _, _, cx| {
+                                this.mutate_config(
+                                    |c| c.gemini_emotion_mode = "non_neutral".into(),
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(segmented_option(
+                            "emo-always",
+                            "每句都标",
+                            emo_mode == "always",
+                            cx.listener(|this, _, _, cx| {
+                                this.mutate_config(
+                                    |c| c.gemini_emotion_mode = "always".into(),
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(segmented_option(
+                            "emo-off",
+                            "关闭",
+                            emo_mode == "off",
+                            cx.listener(|this, _, _, cx| {
+                                this.mutate_config(
+                                    |c| c.gemini_emotion_mode = "off".into(),
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        )),
+                ))
+                .child(hairline())
+                .child(setting_row(
+                    "日常环境也附带情绪标签",
+                    "默认关闭，避免微信、文档等日常正文里出现方括号标签",
+                    apple_switch(
+                        "sw-gem-emo-daily",
+                        self.config.gemini_emotion_in_daily,
+                        cx.listener(|this, _, _, cx| {
+                            this.mutate_config(
+                                |c| c.gemini_emotion_in_daily = !c.gemini_emotion_in_daily,
+                                None,
+                                cx,
+                            );
+                        }),
+                    ),
+                ))
+                .child(hairline())
+                .child(setting_row(
+                    "日常环境一步输出风格",
+                    "将日常情景模板融进同一次Gemini音频请求一步出稿，AI环境仍完整保留原话",
+                    segmented_group()
+                        .child(segmented_option(
+                            "gem-om-polish",
+                            "一步润色",
+                            out_mode == "polish",
+                            cx.listener(|this, _, _, cx| {
+                                this.mutate_config(|c| c.output_mode = "polish".into(), None, cx);
+                            }),
+                        ))
+                        .child(segmented_option(
+                            "gem-om-light",
+                            "轻度纠错",
+                            out_mode == "light_fix",
+                            cx.listener(|this, _, _, cx| {
+                                this.mutate_config(
+                                    |c| c.output_mode = "light_fix".into(),
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(segmented_option(
+                            "gem-om-verbatim",
+                            "纯原话",
+                            out_mode == "verbatim",
+                            cx.listener(|this, _, _, cx| {
+                                this.mutate_config(|c| c.output_mode = "verbatim".into(), None, cx);
+                            }),
+                        )),
+                ))
+                .child(hairline())
+                .child(setting_row(
+                    "异常或断网时自动回退本地千问",
+                    if self.stt_status.model_ready {
+                        "本机已存在千问离线模型（平时不占内存，仅在Gemini异常时按需接管）"
+                    } else {
+                        "尚未下载本地千问模型；开启后可按需下载作为离线兜底"
+                    },
                     div()
                         .flex_shrink_0()
                         .flex()
@@ -2362,9 +3061,9 @@ impl MainWindowView {
                         .items_center()
                         .gap(px(8.0))
                         .when(!self.stt_status.model_ready, |d| {
-                            d.child(primary_button(
-                                "btn-dl-model",
-                                if is_downloading { "下载中……" } else { "下载模型" },
+                            d.child(secondary_button(
+                                "btn-dl-fallback-qwen",
+                                if is_downloading { "下载中……" } else { "下载兜底模型" },
                                 is_downloading,
                                 cx.listener(|this, _, _, cx| {
                                     if let Err(e) = this.pipeline.start_model_download() {
@@ -2374,38 +3073,197 @@ impl MainWindowView {
                                 }),
                             ))
                         })
-                        .child(secondary_button(
-                            "btn-reload-stt",
-                            "重新加载",
-                            false,
+                        .child(apple_switch(
+                            "sw-gem-fb-local",
+                            self.config.gemini_fallback_to_local,
                             cx.listener(|this, _, _, cx| {
-                                this.pipeline.spawn_force_reload_stt();
-                                this.set_toast("正在后台卸载并重新加载千问本地模型……", false, cx);
-                                cx.notify();
+                                this.mutate_config(
+                                    |c| c.gemini_fallback_to_local = !c.gemini_fallback_to_local,
+                                    None,
+                                    cx,
+                                );
                             }),
                         )),
-                ),
-        );
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(primary_button(
+                            "btn-save-gem-stt",
+                            "保存配置",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                this.save_gemini_stt_fields(true, Some(window), cx)
+                            }),
+                        ))
+                        .child(secondary_button(
+                            "btn-test-gem-stt",
+                            if self.testing_gemini_stt {
+                                "正在测速……"
+                            } else {
+                                "测速与连通测试"
+                            },
+                            self.testing_gemini_stt,
+                            cx.listener(|this, _, window, cx| {
+                                this.trigger_test_gemini_stt(window, cx)
+                            }),
+                        )),
+                );
 
-        if !self.stt_status.last_error.is_empty() {
-            stt_card = stt_card.child(
-                div()
-                    .p(px(10.0))
+            if let Some(res) = &self.gemini_stt_test_result {
+                let (bg, fg, title) = if res.ok {
+                    (
+                        STATUS_GREEN_SOFT,
+                        STATUS_GREEN,
+                        format!("音频接口连通成功（{} ms）", res.elapsed_ms),
+                    )
+                } else {
+                    (
+                        STATUS_RED_SOFT,
+                        STATUS_RED,
+                        format!("连通失败（{} ms）：{}", res.elapsed_ms, res.error),
+                    )
+                };
+                let mut banner = div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(11.0))
                     .rounded(px(9.0))
-                    .bg(rgb(STATUS_RED_SOFT))
-                    .text_size(px(12.0))
-                    .text_color(rgb(STATUS_RED))
-                    .child(SharedString::from(format!(
-                        "加载提示：{}",
-                        self.stt_status.last_error
-                    ))),
+                    .bg(rgb(bg))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(fg))
+                            .child(SharedString::from(title)),
+                    );
+                if !res.sample_output.is_empty() {
+                    banner = banner.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(SharedString::from(res.sample_output.clone())),
+                    );
+                }
+                stt_card = stt_card.child(banner);
+            }
+        } else {
+            // 本地千问 Qwen3-ASR 0.6B 状态与控制
+            stt_card = stt_card.child(hairline()).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child("千问Qwen3-ASR 0.6B"),
+                                    )
+                                    .child(
+                                        div().flex_shrink_0().child(badge(
+                                            stt_badge_label,
+                                            stt_bg,
+                                            stt_fg,
+                                        )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(SharedString::from(
+                                        if self.stt_status.model_dir.is_empty() {
+                                            "纯本地离线识别，中英混说与标点表现优异".to_string()
+                                        } else {
+                                            format!("模型路径：{}", self.stt_status.model_dir)
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(!self.stt_status.model_ready, |d| {
+                                d.child(primary_button(
+                                    "btn-dl-model",
+                                    if is_downloading { "下载中……" } else { "下载模型" },
+                                    is_downloading,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Err(e) = this.pipeline.start_model_download() {
+                                            this.set_toast(e, true, cx);
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                            })
+                            .child(secondary_button(
+                                "btn-reload-stt",
+                                "重新加载",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pipeline.spawn_force_reload_stt();
+                                    this.set_toast("正在后台卸载并重新加载千问本地模型……", false, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
             );
+
+            if !self.stt_status.last_error.is_empty() {
+                stt_card = stt_card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(rgb(STATUS_RED_SOFT))
+                        .text_size(px(12.0))
+                        .text_color(rgb(STATUS_RED))
+                        .child(SharedString::from(format!(
+                            "加载提示：{}",
+                            self.stt_status.last_error
+                        ))),
+                );
+            }
         }
 
         if let Some(prog) = &self.download_progress {
             let pct = prog.percent.clamp(0.0, 100.0);
             stt_card = stt_card.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(10.0))
                     .rounded(px(9.0))
                     .bg(rgb(BG_SUBTLE))
@@ -2414,13 +3272,28 @@ impl MainWindowView {
                     .gap(px(6.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .text_size(px(12.0))
                             .text_color(rgb(TEXT_SECONDARY))
-                            .child(SharedString::from(prog.message.clone()))
-                            .child(SharedString::from(format!("{:.0}%", pct))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(SharedString::from(prog.message.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(SharedString::from(format!("{:.0}%", pct))),
+                            ),
                     )
                     .child(
                         div()
@@ -2443,111 +3316,95 @@ impl MainWindowView {
             );
         }
 
-        // 卡片 2：日常场景大模型润色
-        let out_mode = self.config.output_mode.clone();
-        let cur_provider = self.config.llm_provider.clone();
-        let hide_base_url = matches!(cur_provider.as_str(), "gemini" | "anthropic");
-        let is_local = Self::is_local_provider(&cur_provider);
+        // 卡片 2：日常场景大模型润色（仅本地千问模式独立配置；Gemini 模式已将日常润色融进同一次音频请求）
+        let llm_card_opt = if !is_gemini {
+            let out_mode = self.config.output_mode.clone();
+            let cur_provider = self.config.llm_provider.clone();
+            let hide_base_url = matches!(cur_provider.as_str(), "gemini" | "anthropic");
+            let is_local = Self::is_local_provider(&cur_provider);
 
-        let mut provider_chips = div().flex().flex_row().flex_wrap().gap(px(8.0));
-        for &(val, label) in PROVIDER_PRESETS {
-            let selected = cur_provider == val;
-            let pv = val.to_string();
-            provider_chips = provider_chips.child(option_chip(
-                SharedString::from(format!("prov-{}", val)),
-                label,
-                selected,
-                cx.listener(move |this, _, window, cx| {
-                    this.switch_provider(&pv, window, cx);
-                }),
-            ));
-        }
+            let mut provider_chips = div().flex().flex_row().flex_wrap().gap(px(8.0));
+            for &(val, label) in PROVIDER_PRESETS {
+                let selected = cur_provider == val;
+                let pv = val.to_string();
+                provider_chips = provider_chips.child(option_chip(
+                    SharedString::from(format!("prov-{}", val)),
+                    label,
+                    selected,
+                    cx.listener(move |this, _, window, cx| {
+                        this.switch_provider(&pv, window, cx);
+                    }),
+                ));
+            }
 
-        let mut llm_card = card()
-            .child(card_header(
-                "日常场景大模型润色",
-                Some("日常应用由大模型顺句润色与修正错字；AI环境默认完整保留原话"),
-            ))
-            .child(setting_row(
-                "日常输出模式",
-                "未配置API Key或离线时自动保留原话",
-                segmented_group()
-                    .child(segmented_option(
-                        "om-polish",
-                        "大模型润色",
-                        out_mode == "polish",
-                        cx.listener(|this, _, _, cx| {
-                            this.mutate_config(|c| c.output_mode = "polish".into(), None, cx);
-                        }),
-                    ))
-                    .child(segmented_option(
-                        "om-light",
-                        "轻度纠错",
-                        out_mode == "light_fix",
-                        cx.listener(|this, _, _, cx| {
-                            this.mutate_config(|c| c.output_mode = "light_fix".into(), None, cx);
-                        }),
-                    ))
-                    .child(segmented_option(
-                        "om-verbatim",
-                        "纯原话",
-                        out_mode == "verbatim",
-                        cx.listener(|this, _, window, cx| {
-                            // 切换到纯原话隐藏大模型配置输入框（槽位 1～3），主动清零焦点防误判
-                            this.clear_hidden_input_slots(&[1, 2, 3], window);
-                            this.mutate_config(|c| c.output_mode = "verbatim".into(), None, cx);
-                        }),
-                    )),
-            ));
+            let mut llm_card = card()
+                .child(card_header(
+                    "日常场景大模型润色",
+                    Some("日常应用由大模型顺句润色与修正错字；AI环境默认完整保留原话"),
+                ))
+                .child(setting_row(
+                    "日常输出模式",
+                    "未配置API Key或离线时自动保留原话",
+                    segmented_group()
+                        .child(segmented_option(
+                            "om-polish",
+                            "大模型润色",
+                            out_mode == "polish",
+                            cx.listener(|this, _, _, cx| {
+                                this.mutate_config(|c| c.output_mode = "polish".into(), None, cx);
+                            }),
+                        ))
+                        .child(segmented_option(
+                            "om-light",
+                            "轻度纠错",
+                            out_mode == "light_fix",
+                            cx.listener(|this, _, _, cx| {
+                                this.mutate_config(
+                                    |c| c.output_mode = "light_fix".into(),
+                                    None,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(segmented_option(
+                            "om-verbatim",
+                            "纯原话",
+                            out_mode == "verbatim",
+                            cx.listener(|this, _, window, cx| {
+                                // 切换到纯原话隐藏大模型配置输入框（槽位 1～3），主动清零焦点防误判
+                                this.clear_hidden_input_slots(&[1, 2, 3], window);
+                                this.mutate_config(|c| c.output_mode = "verbatim".into(), None, cx);
+                            }),
+                        )),
+                ));
 
-        if out_mode != "verbatim" {
-            llm_card = llm_card
-                .child(hairline())
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child("模型服务商"),
-                        )
-                        .child(provider_chips),
-                )
-                .when(!hide_base_url, |c| {
-                    c.child(
+            if out_mode != "verbatim" {
+                let llm_gem_hint = if cur_provider == "gemini" {
+                    let draft = self.llm_api_key_input.read(cx).value().trim().to_string();
+                    Some(Self::gemini_key_status_info(&draft))
+                } else {
+                    None
+                };
+
+                llm_card = llm_card
+                    .child(hairline())
+                    .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(TEXT_PRIMARY))
-                                    .child(if is_local {
-                                        "本地服务地址"
-                                    } else {
-                                        "接口Base URL（兼容/v1、/v3、/v4等路径）"
-                                    }),
+                                    .child("模型服务商"),
                             )
-                            .child(Input::new(&self.llm_base_url_input)),
+                            .child(provider_chips),
                     )
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .gap(px(12.0))
-                        .child(
+                    .when(!hide_base_url, |c| {
+                        c.child(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.0))
@@ -2556,12 +3413,23 @@ impl MainWindowView {
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(TEXT_PRIMARY))
-                                        .child("模型名称"),
+                                        .child(if is_local {
+                                            "本地服务地址"
+                                        } else {
+                                            "接口Base URL（兼容/v1、/v3、/v4等路径）"
+                                        }),
                                 )
-                                .child(Input::new(&self.llm_model_input)),
+                                .child(Input::new(&self.llm_base_url_input)),
                         )
-                        .when(!is_local, |r| {
-                            r.child(
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(12.0))
+                            .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
@@ -2573,84 +3441,139 @@ impl MainWindowView {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(TEXT_PRIMARY))
-                                            .child("API Key"),
+                                            .child("模型名称"),
                                     )
-                                    .child(Input::new(&self.llm_api_key_input).mask_toggle()),
+                                    .child(Input::new(&self.llm_model_input)),
                             )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(primary_button(
-                            "btn-save-llm",
-                            "保存配置",
-                            false,
-                            cx.listener(|this, _, _, cx| this.save_llm_fields(true, cx)),
-                        ))
-                        .child(secondary_button(
-                            "btn-test-llm",
-                            if self.testing_llm { "正在测试……" } else { "测试连接" },
-                            self.testing_llm,
-                            cx.listener(|this, _, _, cx| this.trigger_test_llm(cx)),
-                        )),
-                );
-
-            if let Some(res) = &self.llm_test_result {
-                let (bg, fg, title) = if res.ok {
-                    (
-                        STATUS_GREEN_SOFT,
-                        STATUS_GREEN,
-                        format!("连接成功（{} ms）", res.elapsed_ms),
+                            .when(!is_local, |r| {
+                                r.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .child(if cur_provider == "gemini" {
+                                                    "API Key（留空自动读环境变量）"
+                                                } else {
+                                                    "API Key"
+                                                }),
+                                        )
+                                        .child(Input::new(&self.llm_api_key_input).mask_toggle()),
+                                )
+                            }),
                     )
-                } else {
-                    (
-                        STATUS_RED_SOFT,
-                        STATUS_RED,
-                        format!("连接失败（{} ms）：{}", res.elapsed_ms, res.error),
-                    )
-                };
-                let mut banner = div()
-                    .p(px(11.0))
-                    .rounded(px(9.0))
-                    .bg(rgb(bg))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
+                    .when_some(llm_gem_hint, |c, (lbl, detail, bg, fg)| {
+                        c.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(9.0))
+                                .rounded(px(9.0))
+                                .bg(rgb(BG_SUBTLE))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(div().flex_shrink_0().child(badge(lbl, bg, fg)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .child(detail),
+                                ),
+                        )
+                    })
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(fg))
-                            .child(SharedString::from(title)),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(primary_button(
+                                "btn-save-llm",
+                                "保存配置",
+                                false,
+                                cx.listener(|this, _, _, cx| this.save_llm_fields(true, cx)),
+                            ))
+                            .child(secondary_button(
+                                "btn-test-llm",
+                                if self.testing_llm { "正在测试……" } else { "测试连接" },
+                                self.testing_llm,
+                                cx.listener(|this, _, _, cx| this.trigger_test_llm(cx)),
+                            )),
                     );
-                if !res.sample_output.is_empty() {
-                    banner = banner.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child(SharedString::from(format!("润色示例：{}", res.sample_output))),
-                    );
-                }
-                llm_card = llm_card.child(banner);
-            }
-        }
 
-        // 卡片 3：专有热词词库
-        let mut hw_chips = div().flex().flex_row().flex_wrap().gap(px(8.0));
-        for (idx, word) in self.config.hotwords.iter().enumerate() {
+                if let Some(res) = &self.llm_test_result {
+                    let (bg, fg, title) = if res.ok {
+                        (
+                            STATUS_GREEN_SOFT,
+                            STATUS_GREEN,
+                            format!("连接成功（{} ms）", res.elapsed_ms),
+                        )
+                    } else {
+                        (
+                            STATUS_RED_SOFT,
+                            STATUS_RED,
+                            format!("连接失败（{} ms）：{}", res.elapsed_ms, res.error),
+                        )
+                    };
+                    let mut banner = div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(11.0))
+                        .rounded(px(9.0))
+                        .bg(rgb(bg))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(fg))
+                                .child(SharedString::from(title)),
+                        );
+                    if !res.sample_output.is_empty() {
+                        banner = banner.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child(SharedString::from(format!("润色示例：{}", res.sample_output))),
+                        );
+                    }
+                    llm_card = llm_card.child(banner);
+                }
+            }
+            Some(llm_card)
+        } else {
+            None
+        };
+
+        // 卡片 3：专有热词词库（严格分离 Gemini 与千问，并把千问的内置精选词与自定义添加词分层展示）
+        let active_custom_hotwords = if is_gemini {
+            &self.config.gemini_hotwords
+        } else {
+            &self.config.hotwords
+        };
+        let mut custom_hw_chips = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        for (idx, word) in active_custom_hotwords.iter().enumerate() {
             let w_del = word.clone();
-            hw_chips = hw_chips.child(
+            custom_hw_chips = custom_hw_chips.child(
                 div()
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded(px(999.0))
-                    .bg(rgb(BG_SUBTLE))
+                    .bg(rgb(ACCENT_BLUE_SOFT))
                     .border_1()
-                    .border_color(rgb(BORDER_LINE))
+                    .border_color(rgb(ACCENT_BLUE_BORDER))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2658,7 +3581,7 @@ impl MainWindowView {
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(ACCENT_BLUE))
                             .child(SharedString::from(word.clone())),
                     )
                     .child(
@@ -2678,38 +3601,139 @@ impl MainWindowView {
             );
         }
 
-        let hotword_sub = format!(
-            "已内置{}条常用技术与专有词条；继续添加项目名、人名或自定义英文大小写，同步提升千问识别与润色准确度",
-            builtin_lexicon_count()
-        );
-        let hotword_card = card()
-            .child(card_header("专有热词词库", Some(&hotword_sub)))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.hotword_add_input)))
-                    .child(primary_button(
-                        "btn-add-hw",
-                        "添加",
-                        false,
-                        cx.listener(|this, _, window, cx| this.add_hotword_from_input(window, cx)),
-                    )),
-            )
-            .child(hw_chips);
+        let hotword_card = if is_gemini {
+            let sub = format!(
+                "Gemini原生已能准确识别常见英文与技术词汇，默认零内置热词负担；仅按需添加自造词、项目名或冷僻人名（同时静默生效{}条离线大小写校对规则）",
+                builtin_lexicon_count()
+            );
+            let mut c = card()
+                .child(card_header("Gemini专属热词（自定义）", Some(&sub)))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.hotword_add_input)))
+                        .child(div().flex_shrink_0().child(primary_button(
+                            "btn-add-hw",
+                            "添加",
+                            false,
+                            cx.listener(|this, _, window, cx| this.add_hotword_from_input(window, cx)),
+                        ))),
+                );
+            if active_custom_hotwords.is_empty() {
+                c = c.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(rgb(BG_SUBTLE))
+                        .text_size(px(12.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("当前未添加Gemini专属热词——常规对话与主流技术词直接说话即可，遇到自造词或冷僻名再按需补充。"),
+                );
+            } else {
+                c = c.child(custom_hw_chips);
+            }
+            c
+        } else {
+            let sub = format!(
+                "内置推荐词与自定义词分开管理，互不混淆（同时静默生效{}条离线大小写校对规则）",
+                builtin_lexicon_count()
+            );
+            let mut builtin_chips = div().flex().flex_row().flex_wrap().gap(px(7.0));
+            for &word in QWEN_BUILTIN_HOTWORDS {
+                builtin_chips = builtin_chips.child(
+                    div()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(BG_SUBTLE))
+                        .border_1()
+                        .border_color(rgb(BORDER_LINE))
+                        .text_size(px(12.0))
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(word),
+                );
+            }
 
-        div()
+            let mut c = card()
+                .child(card_header("千问专有热词", Some(&sub)))
+                .child(setting_row(
+                    "内置精选技术热词（11条）",
+                    "面向本地千问模型预置的常用开发与AI术语，与下方自定义添加词分开管理",
+                    apple_switch(
+                        "sw-qwen-builtin-hw",
+                        self.config.qwen_use_builtin_hotwords,
+                        cx.listener(|this, _, _, cx| {
+                            this.mutate_config(
+                                |c| c.qwen_use_builtin_hotwords = !c.qwen_use_builtin_hotwords,
+                                Some("已更新千问内置热词开关并将在后台同步"),
+                                cx,
+                            );
+                        }),
+                    ),
+                ))
+                .when(self.config.qwen_use_builtin_hotwords, |card_el| {
+                    card_el.child(builtin_chips)
+                })
+                .child(hairline())
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .child("自定义添加热词"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.hotword_add_input)))
+                        .child(div().flex_shrink_0().child(primary_button(
+                            "btn-add-hw",
+                            "添加",
+                            false,
+                            cx.listener(|this, _, window, cx| this.add_hotword_from_input(window, cx)),
+                        ))),
+                );
+            if active_custom_hotwords.is_empty() {
+                c = c.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(rgb(BG_SUBTLE))
+                        .text_size(px(12.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child("尚未添加自定义千问热词，可在上方输入项目名、人名或专有术语回车添加。"),
+                );
+            } else {
+                c = c.child(custom_hw_chips);
+            }
+            c
+        };
+
+        let mut page = div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(stt_card)
-            .child(llm_card)
-            .child(hotword_card)
+            .child(stt_card);
+        if let Some(llm_card) = llm_card_opt {
+            page = page.child(llm_card);
+        }
+        page.child(hotword_card)
     }
 
     fn render_tab_advanced(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3000,13 +4024,15 @@ impl MainWindowView {
             .child(card_header("关于流语", None))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
                     .text_size(px(12.5))
                     .text_color(rgb(TEXT_SECONDARY))
-                    .child("版本：流语0.3.0")
-                    .child("运行方式：本地原生桌面客户端，内置离线语音识别")
+                    .child(concat!("版本：流语", env!("CARGO_PKG_VERSION")))
+                    .child("运行方式：纯Rust原生桌面端，支持Gemini原生音频与本地离线千问双引擎")
                     .child(SharedString::from(format!("配置文件：{}", cfg_path))),
             );
 

@@ -775,8 +775,9 @@ impl LocalSttEngine {
                     m.loading = false;
                     m.last_error.clear();
                 } else {
-                    // 加载期间配置已再次更新，保留 needs_reload 交给后续重载线程按新配置重装
+                    // 加载期间配置已再次更新，保留 needs_reload 并复位 loading，交给后续重载线程按新配置重装
                     m.loaded = false;
+                    m.loading = false;
                     m.needs_reload = true;
                 }
                 Ok(())
@@ -793,6 +794,41 @@ impl LocalSttEngine {
     pub fn ensure_loaded(&self) -> Result<(), String> {
         let mut rt = self.runtime.lock();
         self.ensure_loaded_with_runtime(&mut rt)
+    }
+
+    /// 在持有 runtime 互斥锁的前提下复核期望态后再加载，根除预热、重载与卸载之间的跨线程 TOCTOU 竞态
+    pub fn ensure_loaded_if<F>(&self, should_proceed: F) -> Result<bool, String>
+    where
+        F: FnOnce() -> bool,
+    {
+        let mut rt = self.runtime.lock();
+        if !should_proceed() {
+            let mut m = self.meta.lock();
+            m.loading = false;
+            return Ok(false);
+        }
+        self.ensure_loaded_with_runtime(&mut rt)?;
+        Ok(true)
+    }
+
+    /// 在持有 runtime 互斥锁的前提下复核期望态后再卸载千问句柄释放约 1 GB 内存，避免晚到卸载误杀新热好的模型
+    pub fn unload_if<F>(&self, should_proceed: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        let mut rt = self.runtime.lock();
+        if !should_proceed() {
+            return false;
+        }
+        rt.handle = None;
+        let mut m = self.meta.lock();
+        m.loaded = false;
+        m.loading = false;
+        m.needs_reload = false;
+        m.provider_label.clear();
+        m.last_error.clear();
+        m.config_gen = m.config_gen.wrapping_add(1).max(1);
+        true
     }
 
     pub fn transcribe(&self, audio: &[f32]) -> Result<TranscribeResult, String> {

@@ -1,8 +1,8 @@
 [package]
 name = "liuyu-gpui"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "流语：纯 Rust + GPUI 原生轻量离线语音听写与大模型润色桌面助手"
+description = "流语：纯 Rust + GPUI 原生轻量离线与 Gemini 原生音频听写桌面助手"
 
 [[bin]]
 name = "liuyu"

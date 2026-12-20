@@ -23,6 +23,7 @@ use crate::audio::{
 };
 use crate::config::{ConfigManager, LiuyuConfig, ProfileConfig};
 use crate::context::{resolve_context_profile, ForegroundContext};
+use crate::gemini_stt::GeminiSttEngine;
 use crate::hotkeys::{format_hotkey_label, GlobalHotkeyManager, HotkeyConfig, HotkeyEvent};
 use crate::injector::{
     compute_incremental_diff, InjectOutcome, TargetEditability, TextInjector,
@@ -59,7 +60,8 @@ pub struct DictationRecord {
     pub timestamp: String,
     pub raw_text: String,
     pub final_text: String,
-    pub mode: String, // "agent_raw" | "llm" | "local_llm" | "verbatim" | "fallback_raw" | "short_raw"
+    pub mode: String, // "gemini_agent" | "gemini_daily" | "agent_raw" | "llm" | "local_llm" | "verbatim" | "fallback_raw" | "short_raw"
+    pub emotion: Option<String>,
     pub app_name: String,
     pub stt_ms: u64,
     pub llm_ms: u64,
@@ -151,6 +153,7 @@ impl Default for RuntimeState {
 pub struct DictationPipeline {
     pub config: Arc<ConfigManager>,
     pub stt: Arc<LocalSttEngine>,
+    pub gemini_stt: Arc<GeminiSttEngine>,
     pub audio: Arc<AudioRecorder>,
     pub injector: Arc<TextInjector>,
     pub llm: Arc<LlmPolisher>,
@@ -159,6 +162,7 @@ pub struct DictationPipeline {
     state: Mutex<RuntimeState>,
     session_counter: AtomicU64,
     record_counter: AtomicU64,
+    stt_lifecycle_gen: AtomicU64,
     shutting_down: AtomicBool,
     ui_tx: UnboundedSender<UiEvent>,
 }
@@ -171,8 +175,9 @@ impl DictationPipeline {
 
         let stt = Arc::new(LocalSttEngine::new(
             cfg.qwen_model_dir.clone(),
-            &cfg.hotwords,
+            &cfg.effective_qwen_hotwords(),
         ));
+        let gemini_stt = Arc::new(GeminiSttEngine::new());
 
         let level_tx = ui_tx.clone();
         let audio = Arc::new(AudioRecorder::new(
@@ -196,6 +201,7 @@ impl DictationPipeline {
         let pipeline = Arc::new(Self {
             config,
             stt,
+            gemini_stt,
             audio,
             injector: Arc::new(TextInjector::new()),
             llm: Arc::new(LlmPolisher::new()),
@@ -204,6 +210,7 @@ impl DictationPipeline {
             state: Mutex::new(RuntimeState::default()),
             session_counter: AtomicU64::new(0),
             record_counter: AtomicU64::new(0),
+            stt_lifecycle_gen: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             ui_tx,
         });
@@ -223,8 +230,10 @@ impl DictationPipeline {
         })?);
         *pipeline.hotkeys.lock() = Some(hk_mgr);
 
-        // 后台非阻塞预热加载千问 3-ASR 本地模型，确保主窗瞬间秒开
-        pipeline.spawn_preload_stt();
+        // 仅当当前选用本地千问引擎时才在后台预热千问模型；选用 Gemini 原生听写时零模型内存开销启动
+        if cfg.stt_engine != "gemini" {
+            pipeline.spawn_preload_stt();
+        }
 
         Ok((pipeline, ui_rx))
     }
@@ -238,33 +247,69 @@ impl DictationPipeline {
     }
 
     pub fn spawn_preload_stt(self: &Arc<Self>) {
+        let lifecycle_gen = self.stt_lifecycle_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let p = Arc::clone(self);
         thread::Builder::new()
             .name("liuyu-stt-preload".into())
             .spawn(move || {
-                if p.shutting_down.load(Ordering::Acquire) {
+                if p.shutting_down.load(Ordering::Acquire)
+                    || p.stt_lifecycle_gen.load(Ordering::Acquire) != lifecycle_gen
+                    || p.config.get().stt_engine == "gemini"
+                {
                     return;
                 }
                 p.stt.mark_loading_pending();
                 let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-                let _ = p.stt.ensure_loaded();
+                let _ = p.stt.ensure_loaded_if(|| {
+                    !p.shutting_down.load(Ordering::Acquire)
+                        && p.stt_lifecycle_gen.load(Ordering::Acquire) == lifecycle_gen
+                        && p.config.get().stt_engine != "gemini"
+                });
                 let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
             })
             .ok();
     }
 
-    /// 强制卸载现有识别器句柄并在后台重新加载（先广播 loading = true 再执行重载，确保界面实时呈现加载中）
-    pub fn spawn_force_reload_stt(self: &Arc<Self>) {
+    /// 切换到 Gemini 原生听写（或完成临时回退）时在后台按世代安全卸载本地千问句柄释放约 1 GB 内存
+    pub fn spawn_unload_stt(self: &Arc<Self>) {
+        let lifecycle_gen = self.stt_lifecycle_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let p = Arc::clone(self);
         thread::Builder::new()
-            .name("liuyu-stt-reload".into())
+            .name("liuyu-stt-unload".into())
             .spawn(move || {
                 if p.shutting_down.load(Ordering::Acquire) {
                     return;
                 }
+                p.stt.unload_if(|| {
+                    !p.shutting_down.load(Ordering::Acquire)
+                        && p.stt_lifecycle_gen.load(Ordering::Acquire) == lifecycle_gen
+                        && p.config.get().stt_engine == "gemini"
+                });
+                let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
+            })
+            .ok();
+    }
+
+    /// 强制卸载现有识别器句柄并在后台重新加载（在 runtime 锁内二次校验世代与引擎，杜绝切往 Gemini 后仍驻留千问）
+    pub fn spawn_force_reload_stt(self: &Arc<Self>) {
+        let lifecycle_gen = self.stt_lifecycle_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let p = Arc::clone(self);
+        thread::Builder::new()
+            .name("liuyu-stt-reload".into())
+            .spawn(move || {
+                if p.shutting_down.load(Ordering::Acquire)
+                    || p.stt_lifecycle_gen.load(Ordering::Acquire) != lifecycle_gen
+                    || p.config.get().stt_engine == "gemini"
+                {
+                    return;
+                }
                 p.stt.mark_force_reload_pending();
                 let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-                let res = p.stt.ensure_loaded();
+                let res = p.stt.ensure_loaded_if(|| {
+                    !p.shutting_down.load(Ordering::Acquire)
+                        && p.stt_lifecycle_gen.load(Ordering::Acquire) == lifecycle_gen
+                        && p.config.get().stt_engine != "gemini"
+                });
                 let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
                 if let Err(err) = res {
                     let _ = p.ui_tx.send(UiEvent::Notice {
@@ -384,17 +429,35 @@ impl DictationPipeline {
             }
         }
 
-        // 3. 仅当模型路径或热词变更时才后台重载千问引擎
-        if self
-            .stt
-            .update_settings(&next.qwen_model_dir, &next.hotwords)
-        {
+        // 3. 联动听写引擎切换与本地千问按需加载/卸载（Gemini 模式下不占用本地千问常驻内存）
+        let qwen_hw = next.effective_qwen_hotwords();
+        let stt_settings_changed = self.stt.update_settings(&next.qwen_model_dir, &qwen_hw);
+        if prev.stt_engine != next.stt_engine {
+            if next.stt_engine == "gemini" {
+                self.spawn_unload_stt();
+            } else {
+                self.spawn_preload_stt();
+            }
+        } else if stt_settings_changed && next.stt_engine != "gemini" {
             self.spawn_preload_stt();
         }
 
         let _ = self.ui_tx.send(UiEvent::ConfigChanged(next.clone()));
         self.emit_overlay();
         Ok(next)
+    }
+
+    /// 异步测试 Gemini 原生音频听写接口连通性与耗时（不阻塞 GPUI 主线程）
+    pub fn run_test_gemini_stt<F>(self: &Arc<Self>, on_done: F)
+    where
+        F: FnOnce(ConnectionTestResult) + Send + 'static,
+    {
+        let cfg = self.config.get();
+        let gem = Arc::clone(&self.gemini_stt);
+        self.tokio_rt.spawn(async move {
+            let res = gem.test_connection(&cfg).await;
+            on_done(res);
+        });
     }
 
     /// 异步测试大模型连通性（不阻塞 GPUI 主线程）
@@ -431,7 +494,11 @@ impl DictationPipeline {
             p.state.lock().downloading_model = false;
             match res {
                 Ok(_dir) => {
-                    p.spawn_preload_stt();
+                    if p.config.get().stt_engine != "gemini" {
+                        p.spawn_preload_stt();
+                    } else {
+                        let _ = tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
+                    }
                 }
                 Err(e) => {
                     let _ = tx.send(UiEvent::DownloadProgress(DownloadProgress {
@@ -624,9 +691,9 @@ impl DictationPipeline {
                 return;
             }
 
-            // 说完统一进框模式（默认）：录音期间不做任何中途转写，也不提前向输入框写字退格，
+            // 说完统一进框模式（默认）或 Gemini 原生音频模式：录音期间不做任何中途本地转写，
             // 保持 0% 录音期推理开销，等用户按下停止键后再一次性精准识别并干干净净进框
-            if cfg.delivery_mode != "streaming" {
+            if cfg.delivery_mode != "streaming" || cfg.stt_engine == "gemini" {
                 continue;
             }
 
@@ -734,8 +801,9 @@ impl DictationPipeline {
             }
 
             // 预览与实时进框词表及可选数字规整（AI 环境同样遵循本地克制数字规范开关）
+            let qwen_hw = cfg.effective_qwen_hotwords();
             let mut display_text =
-                apply_offline_lexicon(&raw_preview, &cfg.hotwords, &cfg.word_replacements);
+                apply_offline_lexicon(&raw_preview, &qwen_hw, &cfg.word_replacements);
             if cfg.enable_local_number_norm {
                 display_text = normalize_chinese_numbers(&display_text);
             }
@@ -875,70 +943,179 @@ impl DictationPipeline {
         thread::Builder::new()
             .name(format!("liuyu-fin-{}", session_id))
             .spawn(move || {
-                let stt_started = Instant::now();
-                let tail_slice = if audio_samples.len() > cursor_samples {
-                    &audio_samples[cursor_samples..]
-                } else {
-                    &[]
-                };
+                // 统一产出 (raw_text, final_text, mode, emotion, stt_ms, llm_ms, base_note)
+                let mut outcome: Option<(
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    u64,
+                    u64,
+                    String,
+                )> = None;
+                let mut gemini_fallback_note: Option<String> = None;
 
-                let mut stt_error: Option<String> = None;
-                if tail_slice.len() >= (TARGET_SAMPLE_RATE as usize) / 5
-                    && has_voice_activity(tail_slice, TARGET_SAMPLE_RATE as i32)
-                {
-                    match p.stt.transcribe(tail_slice) {
-                        Ok(res) => {
-                            let t = res.text.trim();
-                            if !t.is_empty() {
-                                committed_segments.push(t.to_string());
+                // 路径 A：Gemini 原生音频一步听写（自带情绪标签，日常情景润色融进同一次音频请求）
+                if cfg.stt_engine == "gemini" {
+                    match p.tokio_rt.block_on(p.gemini_stt.transcribe_audio(
+                        &audio_samples,
+                        &cfg,
+                        &profile,
+                        context.is_agent_context,
+                    )) {
+                        Ok(gem_res) => {
+                            if gem_res.final_text.trim().is_empty() {
+                                let mut st = p.state.lock();
+                                if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
+                                    st.phase = PipelinePhase::Idle;
+                                    st.active = None;
+                                }
+                                drop(st);
+                                p.emit_overlay();
+                                return;
+                            }
+                            let mode = if gem_res.one_shot_polished {
+                                "gemini_daily".to_string()
+                            } else {
+                                "gemini_agent".to_string()
+                            };
+                            let note = format!(
+                                "Gemini原生听写（{} · {}）",
+                                gem_res.model_used,
+                                gem_res.key_source.label()
+                            );
+                            outcome = Some((
+                                gem_res.raw_body,
+                                gem_res.final_text.trim().to_string(),
+                                mode,
+                                gem_res.emotion_tag,
+                                gem_res.elapsed_ms,
+                                0,
+                                note,
+                            ));
+                        }
+                        Err(gem_err) => {
+                            if cfg.gemini_fallback_to_local && p.stt.get_status().model_ready {
+                                let brief: String = gem_err.chars().take(60).collect();
+                                gemini_fallback_note =
+                                    Some(format!("Gemini异常（{}），已自动回退本地千问", brief));
+                            } else {
+                                let mut st = p.state.lock();
+                                if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
+                                    st.phase = PipelinePhase::Idle;
+                                    st.active = None;
+                                    let _ = p.ui_tx.send(UiEvent::Notice {
+                                        message: format!("Gemini听写失败：{}", gem_err),
+                                        is_error: true,
+                                    });
+                                }
+                                drop(st);
+                                p.emit_overlay();
+                                return;
                             }
                         }
-                        Err(e) => {
-                            stt_error = Some(e);
+                    }
+                }
+
+                // 路径 B：本地千问 Qwen3-ASR 0.6B（或 Gemini 异常后的本地自动回退）
+                if outcome.is_none() {
+                    // 进入本地千问冷加载或回退前先核验是否已被 Esc 取消或正在关机，避免无效加载约 1 GB 本地模型
+                    if p.shutting_down.load(Ordering::Acquire) || inject_coord.lock().cancelled {
+                        return;
+                    }
+                    let used_local_fallback = gemini_fallback_note.is_some();
+                    let stt_started = Instant::now();
+                    let tail_slice = if audio_samples.len() > cursor_samples {
+                        &audio_samples[cursor_samples..]
+                    } else {
+                        &[]
+                    };
+
+                    let mut stt_error: Option<String> = None;
+                    if tail_slice.len() >= (TARGET_SAMPLE_RATE as usize) / 5
+                        && has_voice_activity(tail_slice, TARGET_SAMPLE_RATE as i32)
+                    {
+                        match p.stt.transcribe(tail_slice) {
+                            Ok(res) => {
+                                let t = res.text.trim();
+                                if !t.is_empty() {
+                                    committed_segments.push(t.to_string());
+                                }
+                            }
+                            Err(e) => {
+                                stt_error = Some(e);
+                            }
+                        }
+                        if used_local_fallback {
+                            // 仅在 Gemini 异常临时借用本地千问后立即按世代安全异步卸载，归还约 1 GB 常驻内存
+                            let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
+                            if p.config.get().stt_engine == "gemini" {
+                                p.spawn_unload_stt();
+                            }
                         }
                     }
-                }
-                let stt_ms = stt_started.elapsed().as_millis() as u64;
-                let mut raw_text = join_segments_list(&committed_segments);
+                    let stt_ms = stt_started.elapsed().as_millis() as u64;
+                    let mut raw_text = join_segments_list(&committed_segments);
 
-                // 若尾段转写偶发空结果但流式阶段已在框内打出有效草稿，用已注入草稿兜底入库，不留无记录孤稿
-                if raw_text.trim().is_empty() {
-                    let fallback_draft = inject_coord.lock().injected_text.trim().to_string();
-                    if !fallback_draft.is_empty() {
-                        raw_text = fallback_draft;
-                    }
-                }
-
-                if raw_text.trim().is_empty() {
-                    let mut st = p.state.lock();
-                    if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
-                        st.phase = PipelinePhase::Idle;
-                        st.active = None;
-                        if let Some(err) = stt_error {
-                            let _ = p.ui_tx.send(UiEvent::Notice {
-                                message: err,
-                                is_error: true,
-                            });
+                    // 若尾段转写偶发空结果但流式阶段已在框内打出有效草稿，用已注入草稿兜底入库，不留无记录孤稿
+                    if raw_text.trim().is_empty() {
+                        let fallback_draft = inject_coord.lock().injected_text.trim().to_string();
+                        if !fallback_draft.is_empty() {
+                            raw_text = fallback_draft;
                         }
                     }
-                    drop(st);
-                    p.emit_overlay();
-                    return;
-                }
 
-                // 智能分流：AI 环境 100% 完整保留原话（仍遵循本地数字规范开关）；日常应用走外接或本地大模型润色
-                let polish = p.tokio_rt.block_on(p.llm.process_text(
-                    &raw_text,
-                    &cfg,
-                    &profile,
-                    context.is_agent_context,
-                ));
+                    if raw_text.trim().is_empty() {
+                        let mut st = p.state.lock();
+                        if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
+                            st.phase = PipelinePhase::Idle;
+                            st.active = None;
+                            if let Some(err) = stt_error {
+                                let _ = p.ui_tx.send(UiEvent::Notice {
+                                    message: err,
+                                    is_error: true,
+                                });
+                            }
+                        }
+                        drop(st);
+                        p.emit_overlay();
+                        return;
+                    }
+
+                    if p.shutting_down.load(Ordering::Acquire) || inject_coord.lock().cancelled {
+                        return;
+                    }
+
+                    // 智能分流：AI 环境 100% 完整保留原话（仍遵循本地数字规范开关）；日常应用走外接或本地大模型润色
+                    let polish = p.tokio_rt.block_on(p.llm.process_text(
+                        &raw_text,
+                        &cfg,
+                        &profile,
+                        context.is_agent_context,
+                    ));
+                    let merged_note = match gemini_fallback_note {
+                        Some(fb) => fb,
+                        None => polish.note,
+                    };
+                    outcome = Some((
+                        raw_text,
+                        polish.final_text.trim().to_string(),
+                        polish.mode,
+                        None,
+                        stt_ms,
+                        polish.elapsed_ms,
+                        merged_note,
+                    ));
+                }
 
                 if p.shutting_down.load(Ordering::Acquire) {
                     return;
                 }
 
-                let final_text = polish.final_text.trim().to_string();
+                let Some((raw_text, final_text, mode, emotion, stt_ms, llm_ms, base_note)) = outcome
+                else {
+                    return;
+                };
                 let mut saved_to_clipboard_only = false;
                 let mut kept_in_clipboard_fallback = false;
 
@@ -1015,17 +1192,18 @@ impl DictationPipeline {
                 } else if kept_in_clipboard_fallback {
                     "已尝试输入并同步留存剪贴板兜底".to_string()
                 } else {
-                    polish.note
+                    base_note
                 };
                 let rec = DictationRecord {
                     id: p.record_counter.fetch_add(1, Ordering::AcqRel) + 1,
                     timestamp: Local::now().format("%H:%M:%S").to_string(),
                     raw_text: raw_text.clone(),
                     final_text: final_text.clone(),
-                    mode: polish.mode,
+                    mode,
+                    emotion,
                     app_name: context.process_name,
                     stt_ms,
-                    llm_ms: polish.elapsed_ms,
+                    llm_ms,
                     note: record_note,
                 };
 
