@@ -2,7 +2,8 @@
 //!
 //! 完整延续三轮复验打磨出的零误伤边界：
 //! - 必转：明确带“分”字的“几点几分”时刻（如“八点二十五分”→“8:25”、“八点零五分”→“8:05”）、
-//!   小数（含带空格或无空格接西文单位）、多段版本号、百分比、四位逐位年份、西文单位数值与最纯粹的 3 类中文科技单位（赫兹系、毫秒微秒纳秒、毫安时与瓦时）；
+//!   公历组合日期（年月日/号、年月、月日/号，如“二零二六年十二月二十一日”→“2026年12月21日”、“十月一日”→“10月1日”）与四位逐位年份、
+//!   小数（含带空格或无空格接西文单位，兼防两位前导零时间口语误变小数）、多段版本号、百分比、西文单位数值与最纯粹的 3 类中文科技单位（赫兹系、毫秒微秒纳秒、毫安时与瓦时）；
 //! - 严密保护：“八点半”“八点一刻”“九点整”“评分八点五分”“三点五分钟”“第一点一定要注意”
 //!   “明天九点一起开会”“一点一点来”“下午三点一个会议”“五A景区”“三A大作”等高频日常表达；
 //! - 离线大小写词库：保护 GitHub、TypeScript、FastAPI、Qwen3、Codex、CoT、GPUI 等专有名词与热词。
@@ -89,6 +90,24 @@ static RE_PERCENT: Lazy<Regex> = Lazy::new(|| {
     ))
     .unwrap()
 });
+static RE_CALENDAR_YMD: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(&format!(
+        r"([{CN_PURE_DIGITS}]{{4}}|\d{{4}})年(十二|十一|十|一|二|三|四|五|六|七|八|九|1[0-2]|0?[1-9])月(三十一|三十|二十[一二三四五六七八九]?|十[一二三四五六七八九]?|[一二三四五六七八九]|3[01]|[12]\d|0?[1-9])([日号])"
+    ))
+    .unwrap()
+});
+static RE_CALENDAR_YM: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(&format!(
+        r"([{CN_PURE_DIGITS}]{{4}}|\d{{4}})年(十二|十一|十|一|二|三|四|五|六|七|八|九|1[0-2]|0?[1-9])月"
+    ))
+    .unwrap()
+});
+static RE_CALENDAR_MD: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"(十二|十一|十|一|二|三|四|五|六|七|八|九|1[0-2]|0?[1-9])月(三十一|三十|二十[一二三四五六七八九]?|十[一二三四五六七八九]?|[一二三四五六七八九]|3[01]|[12]\d|0?[1-9])([日号])",
+    )
+    .unwrap()
+});
 static RE_YEAR: Lazy<Regex> =
     Lazy::new(|| Regex::new(&format!("([{CN_PURE_DIGITS}]{{4}})年")).unwrap());
 static RE_MULTI_DOT: Lazy<Regex> = Lazy::new(|| {
@@ -106,9 +125,13 @@ static RE_SINGLE_DOT: Lazy<Regex> = Lazy::new(|| {
 static RE_SINGLE_DOT_PREV_HINT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?:版本|[vV]|约|大概|大约|是|为|达|到|涨|降|升|提|加|减|乘|除|了|成|至|占|超|破|近|剩|差|重|长|宽|高|厚|距)$").unwrap()
 });
+/// 专用于两位前导零小数（如“一点零五”“二十三点零一”）的前置数值提示：排除“是/为/了/到”等泛动词及“约/大概/大约/近”等概数词，防“现在大概八点零五”“现在是二十三点零一”误变为小数
+static RE_ZERO_DECIMAL_PREV_HINT: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:版本|[vV]|达|涨|降|升|提|加|减|乘|除|占|超|破|剩|差|重|长|宽|高|厚|距|率|值|延迟|耗时|等于)$").unwrap()
+});
 static RE_SINGLE_DOT_NEXT_HINT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(&format!(
-        r"^(?:倍|元|块|毛|角|分钱|米|厘米|毫米|公里|千米|千克|公斤|克|斤|吨|升|毫升|秒|小时|年|天|度|摄氏度|折|万|亿|千|百|版本|%|[ \t]*(?:{LATIN_UNITS})(?:[^A-Za-z0-9]|$))"
+        r"^(?:倍|元|块|毛|角|分钱|米|厘米|毫米|公里|千米|千克|公斤|克|斤|吨|升|毫升|毫秒|微秒|纳秒|秒|小时|年|天|度|摄氏度|折|万|亿|千|百|版本|欧姆|伏特|安培|瓦特|分贝|{CN_TECH_UNITS_PATTERN}|%|[ \t]*(?:{LATIN_UNITS})(?:[^A-Za-z0-9]|$))"
     ))
     .unwrap()
 });
@@ -444,6 +467,56 @@ fn split_wan_qian_base_unit(unit: &str) -> Option<&'static str> {
     }
 }
 
+fn parse_calendar_year(raw: &str) -> Option<String> {
+    if raw.len() == 4 && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(raw.to_string());
+    }
+    let digits: String = raw
+        .chars()
+        .filter_map(|c| cn_digit(c).map(|d| char::from_digit(d as u32, 10).unwrap()))
+        .collect();
+    (digits.len() == 4).then_some(digits)
+}
+
+fn parse_calendar_month(raw: &str) -> Option<u32> {
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let v = raw.parse::<u32>().ok()?;
+        return (1..=12).contains(&v).then_some(v);
+    }
+    let v = chinese_to_int(raw)?;
+    (1..=12).contains(&v).then_some(v as u32)
+}
+
+fn parse_calendar_day(raw: &str) -> Option<u32> {
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let v = raw.parse::<u32>().ok()?;
+        return (1..=31).contains(&v).then_some(v);
+    }
+    let v = chinese_to_int(raw)?;
+    (1..=31).contains(&v).then_some(v as u32)
+}
+
+/// 判定候选公历日期（含直接紧邻或经由“四位年份 + 年”承接的月日）前方是否带有“农历/阴历/旧历”前缀
+fn has_lunar_date_prefix(s: &str, start: usize) -> bool {
+    let prefix = &s[..start];
+    if prefix.ends_with("农历") || prefix.ends_with("阴历") || prefix.ends_with("旧历") {
+        return true;
+    }
+    if let Some(before_year) = prefix.strip_suffix('年') {
+        let trimmed_digits = before_year
+            .trim_end_matches(|c: char| c.is_ascii_digit() || CN_PURE_DIGITS.contains(c));
+        let year_char_count = before_year[trimmed_digits.len()..].chars().count();
+        if year_char_count == 4
+            && (trimmed_digits.ends_with("农历")
+                || trimmed_digits.ends_with("阴历")
+                || trimmed_digits.ends_with("旧历"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_time_hour(raw: &str) -> Option<u32> {
     if raw.chars().all(|c| c.is_ascii_digit()) {
         let v = raw.parse::<u32>().ok()?;
@@ -762,12 +835,12 @@ where
     out
 }
 
-/// 克制型中文数字规范器（默认包含 3 类安全中文科技单位转换，供离线或关闭云端语境单位时兜底）
+/// 克制型中文数字规范器（含公历日期、精确时刻、小数版本号、前导零时间口语护栏与 3 类安全中文科技单位，供离线或关闭云端语义规范时兜底）
 pub fn normalize_chinese_numbers(text: &str) -> String {
     normalize_chinese_numbers_ex(text, true)
 }
 
-/// 可选是否执行本地机械中文科技单位转换的数字规范器（云端大模型已完成语境单位切换时传 false，避免二次冲突）
+/// 可选是否执行本地机械中文科技单位转换的数字规范器（在线开启云端语义数字、日期、时刻与单位规范时由主流程直接跳过本函数，仅离线或定向单测调用）
 pub fn normalize_chinese_numbers_ex(text: &str, convert_cn_tech_units: bool) -> String {
     if text.trim().is_empty() {
         return text.to_string();
@@ -848,9 +921,83 @@ pub fn normalize_chinese_numbers_ex(text: &str, convert_cn_tech_units: bool) -> 
         })
         .into_owned();
 
-    // 2. 四位逐位年份
+    // 2. 公历组合日期（年月日/号、年月、月日/号）与四位逐位年份，避免产生“2022年十月二十七日”式半中半西割裂；
+    // 全链路统一跳过“农历/阴历/旧历”前缀，并允许完整“日/号”结尾日期紧跟时刻或数字（如“十月二十七日8:25”）
+    let snap_ymd = working.clone();
+    working = RE_CALENDAR_YMD
+        .replace_all(&snap_ymd, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let pc = prev_char(&snap_ymd, m.start());
+            if is_forbidden_prefix(pc)
+                || pc.is_some_and(|c| c.is_ascii_digit())
+                || has_lunar_date_prefix(&snap_ymd, m.start())
+            {
+                return m.as_str().to_string();
+            }
+            match (
+                parse_calendar_year(&caps[1]),
+                parse_calendar_month(&caps[2]),
+                parse_calendar_day(&caps[3]),
+            ) {
+                (Some(y), Some(mon), Some(day)) => format!("{y}年{mon}月{day}{}", &caps[4]),
+                _ => m.as_str().to_string(),
+            }
+        })
+        .into_owned();
+
+    let snap_ym = working.clone();
+    working = RE_CALENDAR_YM
+        .replace_all(&snap_ym, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let pc = prev_char(&snap_ym, m.start());
+            if is_forbidden_prefix(pc)
+                || pc.is_some_and(|c| c.is_ascii_digit())
+                || has_lunar_date_prefix(&snap_ym, m.start())
+            {
+                return m.as_str().to_string();
+            }
+            if next_char(&snap_ym, m.end())
+                .is_some_and(|c| CN_NUM_CHARS.contains(c) || c.is_ascii_digit() || c == '个')
+            {
+                return m.as_str().to_string();
+            }
+            match (parse_calendar_year(&caps[1]), parse_calendar_month(&caps[2])) {
+                (Some(y), Some(mon)) => format!("{y}年{mon}月"),
+                _ => m.as_str().to_string(),
+            }
+        })
+        .into_owned();
+
+    let snap_md = working.clone();
+    working = RE_CALENDAR_MD
+        .replace_all(&snap_md, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let pc = prev_char(&snap_md, m.start());
+            if is_forbidden_prefix(pc)
+                || pc.is_some_and(|c| c.is_ascii_digit() || "第几闰".contains(c))
+                || has_lunar_date_prefix(&snap_md, m.start())
+            {
+                return m.as_str().to_string();
+            }
+            match (parse_calendar_month(&caps[1]), parse_calendar_day(&caps[2])) {
+                (Some(mon), Some(day)) => format!("{mon}月{day}{}", &caps[3]),
+                _ => m.as_str().to_string(),
+            }
+        })
+        .into_owned();
+
+    // 孤立四位逐位年份（同样避开农历/阴历/旧历前缀，防止将“农历二零二二年十月一日”撕成半中半西）
+    let snap_y = working.clone();
     working = RE_YEAR
-        .replace_all(&working, |caps: &Captures| {
+        .replace_all(&snap_y, |caps: &Captures| {
+            let m = caps.get(0).unwrap();
+            let pc = prev_char(&snap_y, m.start());
+            if is_forbidden_prefix(pc)
+                || pc.is_some_and(|c| c.is_ascii_digit())
+                || has_lunar_date_prefix(&snap_y, m.start())
+            {
+                return m.as_str().to_string();
+            }
             let digits: String = caps[1]
                 .chars()
                 .filter_map(|c| cn_digit(c).map(|d| char::from_digit(d as u32, 10).unwrap()))
@@ -902,8 +1049,17 @@ pub fn normalize_chinese_numbers_ex(text: &str, convert_cn_tech_units: bool) -> 
                 .rev()
                 .collect();
             let suffix_slice: String = snap_b[m.end()..].chars().take(12).collect();
+            let is_zero_leading_time_like = frac.chars().count() == 2
+                && matches!(frac.chars().next(), Some('零' | '〇'))
+                && chinese_to_int(whole).is_some_and(|h| (0..=23).contains(&h));
             if frac.chars().count() == 1
                 && !RE_SINGLE_DOT_PREV_HINT.is_match(&prefix_slice)
+                && !RE_SINGLE_DOT_NEXT_HINT.is_match(&suffix_slice)
+            {
+                return m.as_str().to_string();
+            }
+            if is_zero_leading_time_like
+                && !RE_ZERO_DECIMAL_PREV_HINT.is_match(&prefix_slice)
                 && !RE_SINGLE_DOT_NEXT_HINT.is_match(&suffix_slice)
             {
                 return m.as_str().to_string();
@@ -920,7 +1076,7 @@ pub fn normalize_chinese_numbers_ex(text: &str, convert_cn_tech_units: bool) -> 
         .into_owned();
 
     // 3C. 最纯粹的 3 类多字中文科技单位转标准西文符号（如“二百四十赫兹”→“240 Hz”、“四点一七毫秒”→“4.17 ms”、“五千毫安时”→“5000 mAh”）
-    // 当云端大模型已按语境完成语义单位切换时跳过本步机械转换，防止违背上下文
+    // 供离线或未启用云端语义规范时兜底（在线开启云端语义规范时主流程已跳过整个本地数字规整函数）
     if convert_cn_tech_units {
         let snap_u = working.clone();
         let mut last_unit_replaced_end: Option<usize> = None;
@@ -1106,7 +1262,48 @@ mod tests {
         assert_eq!(normalize_chinese_numbers("速度提升了一点五倍"), "速度提升了1.5倍");
         assert_eq!(normalize_chinese_numbers("这是v三点零版本"), "这是v3.0版本");
         assert_eq!(normalize_chinese_numbers("好评率达到百分之九十五点五"), "好评率达到95.5%");
-        assert_eq!(normalize_chinese_numbers("二零二六年发布了新架构"), "2026年发布了新架构");
+        assert_eq!(
+            normalize_chinese_numbers("二零二六年发布了新架构"),
+            "2026年发布了新架构"
+        );
+        // 离线公历组合日期统一转阿拉伯数字（杜绝“2022年十月二十七日”割裂），支持紧跟时刻与常见承接词，并全链路保护农历、成语与口语时长
+        assert_eq!(
+            normalize_chinese_numbers(
+                "今天是二零二二年十月二十七日，今天是2022年十二月二十一日，今天是十月一日，去年五月一号，二零二六年十二月"
+            ),
+            "今天是2022年10月27日，今天是2022年12月21日，今天是10月1日，去年5月1号，2026年12月"
+        );
+        assert_eq!(
+            normalize_chinese_numbers(
+                "今天是二零二二年十月二十七日八点二十五分，十月一日八点二十五分开会，今天是二零二二年十月二十七日二十三点零一，十月一日十点开会"
+            ),
+            "今天是2022年10月27日8:25，10月1日8:25开会，今天是2022年10月27日二十三点零一，10月1日十点开会"
+        );
+        assert_eq!(
+            normalize_chinese_numbers(
+                "然后十月一日我们出发，之前五月一号去过，这个十月一日放假，马上五月一日到了，接下来十月一日有活动，原本十月一日发布，闰五月一日保留"
+            ),
+            "然后10月1日我们出发，之前5月1号去过，这个10月1日放假，马上5月1日到了，接下来10月1日有活动，原本10月1日发布，闰五月一日保留"
+        );
+        assert_eq!(
+            normalize_chinese_numbers(
+                "农历八月十五吃月饼，农历十月一日拜访，农历二零二二年十月一日，农历2022年八月十五日，阴历二零二五年五月五日，农历二零二六年十二月，十月怀胎不容易，三个月后再看，五四运动和一二九运动"
+            ),
+            "农历八月十五吃月饼，农历十月一日拜访，农历二零二二年十月一日，农历2022年八月十五日，阴历二零二五年五月五日，农历二零二六年十二月，十月怀胎不容易，三个月后再看，五四运动和一二九运动"
+        );
+        // 离线两位前导零小数防误伤：无数值或单位语境（含“大概/大约/近”等概数词）不误变小数 23.01，有单位/版本语境照常转换
+        assert_eq!(
+            normalize_chinese_numbers(
+                "现在是凌晨二十三点，哦，不是凌晨，重说，二十三点零一。现在是二十三点零一。晚上二十三点零一我们再对一下。现在大概八点零五，大约二十三点零一，临近九点零五。"
+            ),
+            "现在是凌晨二十三点，哦，不是凌晨，重说，二十三点零一。现在是二十三点零一。晚上二十三点零一我们再对一下。现在大概八点零五，大约二十三点零一，临近九点零五。"
+        );
+        assert_eq!(
+            normalize_chinese_numbers(
+                "这个电阻阻值是二十三点零一欧姆，大概四点零五毫秒，升级到一点零二版本，版本一点零五"
+            ),
+            "这个电阻阻值是23.01欧姆，大概4.05 ms，升级到1.02版本，版本1.05"
+        );
         assert_eq!(normalize_chinese_numbers("显存十六GB，刷新率六十Hz"), "显存16 GB，刷新率60 Hz");
         assert_eq!(normalize_chinese_numbers("需要一点五GB内存"), "需要1.5 GB内存");
         assert_eq!(

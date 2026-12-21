@@ -35,7 +35,6 @@ use crate::sherpa::{
 };
 use crate::text_norm::{
     apply_offline_lexicon, map_text_outside_voice_tags, normalize_chinese_numbers,
-    normalize_chinese_numbers_ex,
 };
 use crate::windows_app::{get_foreground_window_hwnd, play_soft_chime};
 
@@ -1273,11 +1272,9 @@ impl DictationPipeline {
             let mut final_out = map_text_outside_voice_tags(&working_text, |seg| {
                 apply_offline_lexicon(seg, &effective_hw, &cfg.word_replacements)
             });
-            if cfg.enable_local_number_norm {
-                let convert_cn_units = !cloud_did_semantic_units;
-                final_out = map_text_outside_voice_tags(&final_out, |seg| {
-                    normalize_chinese_numbers_ex(seg, convert_cn_units)
-                });
+            // 若云端听音增强已按实际语义完成数字、日期、时刻与单位规范，跳过本地机械数字正则防止二次覆盖；离线或关闭时由本地兜底
+            if cfg.enable_local_number_norm && !cloud_did_semantic_units {
+                final_out = map_text_outside_voice_tags(&final_out, normalize_chinese_numbers);
             }
             (
                 final_out.trim().to_string(),

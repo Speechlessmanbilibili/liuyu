@@ -437,7 +437,7 @@ pub struct LiuyuConfig {
     /// 云端听音微校对：对照原始音频修正同音错词、漏字与助词“的、地、得”
     #[serde(default = "default_true")]
     pub cloud_audio_proofread: bool,
-    /// 按实际语义语境智能切换科技与物理单位（生效时跳过本地机械单位正则，离线自动回退本地安全规则）
+    /// 按实际语义语境规范数字、日期、时刻与单位（生效时主流程跳过本地机械数字正则，离线自动回退本地安全规则）
     #[serde(default = "default_true")]
     pub cloud_audio_semantic_units: bool,
     /// 在非终端的 AI 环境下，按语义将明确口述的数学分式、符号与公式转为单行行内 LaTeX（`$...$`），日常口语保持自然中文

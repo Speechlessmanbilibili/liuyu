@@ -24,7 +24,7 @@ use crate::sherpa::{get_models_root_dir, has_qwen3_files, QWEN3_ASR_ARCHIVE_URL}
 use crate::text_norm::{
     apply_offline_lexicon, contains_inline_latex, count_text_units, find_balanced_angle_close,
     find_inline_latex_end, is_valid_bracket_voice_label, map_text_outside_voice_tags,
-    normalize_chinese_numbers_ex,
+    normalize_chinese_numbers,
 };
 
 #[derive(Clone, Debug)]
@@ -491,7 +491,7 @@ impl LlmPolisher {
             .await
     }
 
-    /// 完整文本后处理入口：支持在方案 A 云端听音增强已完成后，跳过重复的“的、地、得”二次调用与本地机械中文单位覆盖
+    /// 完整文本后处理入口：支持在云端听音增强已完成后，跳过重复的“的、地、得”二次调用与本地机械数字正则覆盖
     pub async fn process_text_with_options(
         &self,
         raw_text: &str,
@@ -499,7 +499,7 @@ impl LlmPolisher {
         profile: &ProfileConfig,
         is_agent_context: bool,
         skip_de_particle_fix: bool,
-        skip_local_cn_tech_units: bool,
+        skip_local_number_norm: bool,
     ) -> PolishResult {
         let started = Instant::now();
         let trimmed = raw_text.trim();
@@ -513,16 +513,13 @@ impl LlmPolisher {
             };
         }
 
-        // 1. 先执行词表专有名词纠正与可选的克制中文数字规整（严格跳过【动作】与【语调】方括号标签内部）
+        // 1. 先执行词表专有名词纠正与可选的本地克制中文数字规整（云端已按语义完成数字、日期、时刻与单位规范时跳过，避免二次覆盖）
         let effective_hw = cfg.effective_qwen_hotwords();
         let mut prepared = map_text_outside_voice_tags(trimmed, |seg| {
             apply_offline_lexicon(seg, &effective_hw, &cfg.word_replacements)
         });
-        if cfg.enable_local_number_norm {
-            let convert_cn_units = !skip_local_cn_tech_units;
-            prepared = map_text_outside_voice_tags(&prepared, |seg| {
-                normalize_chinese_numbers_ex(seg, convert_cn_units)
-            });
+        if cfg.enable_local_number_norm && !skip_local_number_norm {
+            prepared = map_text_outside_voice_tags(&prepared, normalize_chinese_numbers);
         }
 
         // 2. AI 环境下开启“完整保留原话”：跳过整段改写，可选按精准编号仅校准“的、地、得”
@@ -1643,6 +1640,31 @@ mod tests {
         assert_eq!(res_off.mode, "agent_raw");
         assert!(!res_off.used_llm);
         assert_eq!(res_off.final_text, "嗯那个我觉得三点五倍可以保留原样");
+
+        // 云端已按语义完成数字、日期、时刻与单位规范时，自动跳过本地机械数字正则防止二次覆盖
+        cfg.enable_local_number_norm = true;
+        let res_cloud_skip = polisher
+            .process_text_with_options(
+                "今天是2026年12月21日，十月怀胎不容易，延迟4.7 ms",
+                &cfg,
+                &profile,
+                true,
+                true,
+                true,
+            )
+            .await;
+        assert_eq!(res_cloud_skip.mode, "agent_raw");
+        assert_eq!(
+            res_cloud_skip.final_text,
+            "今天是2026年12月21日，十月怀胎不容易，延迟4.7 ms"
+        );
+        let res_cloud_skip_raw = polisher
+            .process_text_with_options("嗯那个我觉得三点五倍可以保留原样", &cfg, &profile, true, true, true)
+            .await;
+        assert_eq!(
+            res_cloud_skip_raw.final_text,
+            "嗯那个我觉得三点五倍可以保留原样"
+        );
     }
 
     #[test]

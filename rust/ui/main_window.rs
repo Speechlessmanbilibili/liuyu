@@ -1531,7 +1531,7 @@ impl MainWindowView {
         let hero_sub = if self.config.preserve_raw_in_agent {
             if self.config.cloud_audio_enhance_enabled && has_enh_feature && gemini_key_ready {
                 format!(
-                    "本地千问0.6B出稿 · 云端听音微校对、语境单位、语义LaTeX与轻量双轨标注（支持连续并发说话）{}",
+                    "本地千问0.6B出稿 · 云端听音微校对、语境数字与单位、语义LaTeX与轻量双轨标注（支持连续并发说话）{}",
                     clip_hint
                 )
             } else {
@@ -2801,7 +2801,7 @@ impl MainWindowView {
                         Some(if turning_off {
                             "已关闭云端听音增强，当前纯本地离线出稿"
                         } else {
-                            "已开启云端听音增强（听音微校对、语境单位、语义LaTeX与轻量标注）"
+                            "已开启云端听音增强（听音微校对、语境数字与单位、语义LaTeX与轻量标注）"
                         }),
                         cx,
                     );
@@ -2853,8 +2853,8 @@ impl MainWindowView {
                 ))
                 .child(hairline())
                 .child(setting_row(
-                    "按实际语义语境切换单位",
-                    "参数规格语境自然转西文单位（如 320 W、72°C、1.5 mm），日常叙述保持中文；离线自动回退本地安全规则",
+                    "按实际语义语境规范数字、日期、时刻与单位",
+                    "结合语境将公历日期、精确时刻、小数版本号与科技单位转为标准格式（如2026年12月21日、23:01、240 Hz），保留自然口语习惯；离线自动回退本地规则",
                     apple_switch(
                         "sw-enh-units",
                         self.config.cloud_audio_semantic_units,
@@ -2902,7 +2902,7 @@ impl MainWindowView {
                 .when(self.config.cloud_audio_emotion_tags, |c| {
                     c.child(hairline()).child(setting_row(
                         "日常环境也附带声学与语调标注",
-                        "默认仅在AI环境开启；关闭时日常消息与文档只做听音纠错与语境单位，不插入方括号标注",
+                        "默认仅在AI环境开启；关闭时日常消息与文档只做听音纠错与语境数字规范，不插入方括号标注",
                         apple_switch(
                             "sw-enh-emo-daily",
                             self.config.cloud_audio_emotion_in_daily,
@@ -3529,7 +3529,7 @@ impl MainWindowView {
                 .child(hairline())
                 .child(setting_row(
                     "本地克制数字与单位规整",
-                    "将“一点五GB”“二百四十赫兹”“八点二十五分”等明确数值、科技单位与精确时刻规整为“1.5 GB”“240 Hz”“8:25”，保留自然中文表达（日常与AI环境均生效）",
+                    "将“一点五GB”“二百四十赫兹”“二零二六年十二月二十一日”“八点二十五分”等明确数值、公历日期、科技单位与精确时刻规整为标准格式（开启云端语义规范时自动由云端主导，本项作为离线兜底）",
                     apple_switch(
                         "sw-num-norm",
                         self.config.enable_local_number_norm,
