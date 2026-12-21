@@ -8,10 +8,9 @@ SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
-!include "nsDialogs.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.4.0"
+  !define APP_VERSION "0.5.0"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\dist\Liuyu-Setup-${APP_VERSION}-x64.exe"
@@ -54,11 +53,10 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${APP_VERSION}"
 !define MUI_FINISHPAGE_LINK "访问项目主页"
 !define MUI_FINISHPAGE_LINK_LOCATION "${APP_URL}"
 
-; 安装页顺序（首次全新安装自动呈现默认听写引擎二选一页，覆盖升级自动跳过）
+; 安装页顺序
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
-Page custom EngineChoicePageCreate EngineChoicePageLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 
@@ -69,86 +67,9 @@ Page custom EngineChoicePageCreate EngineChoicePageLeave
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-Var EngineDialog
-Var RadioGemini
-Var RadioLocalQwen
-Var SelectedSttEngine
-
-Function EngineChoicePageCreate
-  ; 覆盖升级（已存在用户配置）时自动跳过，避免干扰或改写现有设置
-  IfFileExists "$LOCALAPPDATA\${APP_EN_NAME}\config.toml" 0 +2
-    Abort
-
-  !insertmacro MUI_HEADER_TEXT "选择默认语音听写引擎" "首次安装可直接选定默认听写方式，安装后随时可在流语“模型与词库”页切换"
-
-  nsDialogs::Create 1018
-  Pop $EngineDialog
-  ${If} $EngineDialog == error
-    Abort
-  ${EndIf}
-
-  ; 检测本机环境变量 GEMINI_API_KEY 与 GOOGLE_API_KEY（严格清理错误标志防污染后续 FileOpen，且绝不写入任何文件）
-  ClearErrors
-  ReadEnvStr $0 "GEMINI_API_KEY"
-  ClearErrors
-  ReadEnvStr $1 "GOOGLE_API_KEY"
-  ClearErrors
-
-  ${NSD_CreateLabel} 0 0 100% 16u "请选择首次启动时默认使用的语音听写引擎："
-  Pop $2
-
-  ${NSD_CreateFirstRadioButton} 8u 20u 94% 14u "Gemini 原生音频听写（推荐 · 支持情绪标签）"
-  Pop $RadioGemini
-  ${NSD_CreateLabel} 20u 35u 90% 22u "默认使用 gemini-3.5-flash-lite，约 1 秒一步出字，免下 838 MB 本地模型；留空自动读取 GEMINI_API_KEY 或 GOOGLE_API_KEY。"
-  Pop $2
-
-  ${NSD_CreateRadioButton} 8u 64u 94% 14u "本地离线千问模型（完全离线 · 不上传音频）"
-  Pop $RadioLocalQwen
-  ${NSD_CreateLabel} 20u 79u 90% 20u "采用本地千问 Qwen3-ASR 0.6B，断网可用，首次使用需下载约 838 MB 模型文件。"
-  Pop $2
-
-  ${If} $0 != ""
-    ${NSD_CreateLabel} 8u 105u 94% 24u "环境检测：已检测到本机环境变量 GEMINI_API_KEY，选用 Gemini 后免填密钥即可直接使用（绝不保存明文）。"
-    Pop $2
-  ${ElseIf} $1 != ""
-    ${NSD_CreateLabel} 8u 105u 94% 24u "环境检测：已检测到本机环境变量 GOOGLE_API_KEY，选用 Gemini 后免填密钥即可直接使用（绝不保存明文）。"
-    Pop $2
-  ${Else}
-    ${NSD_CreateLabel} 8u 105u 94% 24u "环境检测：当前未检测到 GEMINI_API_KEY 或 GOOGLE_API_KEY；若选择 Gemini，启动后可在应用内填写密钥。"
-    Pop $2
-  ${EndIf}
-
-  ; 保留返回上一步后的已选状态；首次进入时若已配置环境变量则默认勾选 Gemini，否则默认勾选本地千问
-  ${If} $SelectedSttEngine == "gemini"
-    ${NSD_Check} $RadioGemini
-  ${ElseIf} $SelectedSttEngine == "local_qwen"
-    ${NSD_Check} $RadioLocalQwen
-  ${ElseIf} $0 != ""
-  ${OrIf} $1 != ""
-    ${NSD_Check} $RadioGemini
-  ${Else}
-    ${NSD_Check} $RadioLocalQwen
-  ${EndIf}
-
-  ; 立即清空临时寄存器，避免环境变量明文驻留全局状态
-  StrCpy $0 ""
-  StrCpy $1 ""
-
-  nsDialogs::Show
-FunctionEnd
-
-Function EngineChoicePageLeave
-  ${NSD_GetState} $RadioGemini $0
-  ${If} $0 == ${BST_CHECKED}
-    StrCpy $SelectedSttEngine "gemini"
-  ${Else}
-    StrCpy $SelectedSttEngine "local_qwen"
-  ${EndIf}
-FunctionEnd
-
 ; 静默结束正在运行的流语进程，避免覆盖升级或卸载时文件被占用
 !macro StopRunningLiuyu
-  nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXE}" /T'
+  nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXE}" /T'
   Pop $0
   Pop $1
   Sleep 400
@@ -188,47 +109,39 @@ Section "${APP_NAME}主程序（必选）" SecCore
   WriteRegDWORD HKCU "${UNINST_REG_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINST_REG_KEY}" "EstimatedSize" "$0"
 
-  ; 若为全新首次安装且用户在向导中选定了默认听写引擎，写入一次性标记交由流语首次启动生成完整 config.toml
-  ${IfNot} ${FileExists} "$LOCALAPPDATA\${APP_EN_NAME}\config.toml"
-    ${If} $SelectedSttEngine != ""
-      CreateDirectory "$LOCALAPPDATA\${APP_EN_NAME}"
-      ClearErrors
-      FileOpen $4 "$LOCALAPPDATA\${APP_EN_NAME}\install_engine.txt" w
-      ${IfNot} ${Errors}
-        FileWrite $4 "$SelectedSttEngine"
-        FileClose $4
-      ${EndIf}
-    ${EndIf}
-  ${EndIf}
-
-  ; 若此前已开启开机自启，自动将自启路径无缝迁移至本次安装位置
-  ClearErrors
-  ReadRegStr $3 HKCU "${AUTOSTART_REG_KEY}" "${APP_EN_NAME}"
-  ${IfNot} ${Errors}
-    ${If} $3 != ""
-      WriteRegStr HKCU "${AUTOSTART_REG_KEY}" "${APP_EN_NAME}" '"$INSTDIR\${APP_EXE}" --autostart'
-    ${EndIf}
-  ${EndIf}
+  ; 若此前已开启开机自启（含旧版注册表 Run 或既有计划任务），自动无缝迁移为免管理员极速登录计划任务并指向本次安装位置
+  nsExec::ExecToStack /TIMEOUT=8000 '"$INSTDIR\${APP_EXE}" --migrate-autostart'
+  Pop $0
+  Pop $1
 SectionEnd
 
 Section "创建桌面快捷方式" SecDesktop
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
-Section /o "开机自动启动（静默驻留托盘）" SecAutostart
-  WriteRegStr HKCU "${AUTOSTART_REG_KEY}" "${APP_EN_NAME}" '"$INSTDIR\${APP_EXE}" --autostart'
-  DeleteRegValue HKCU "${STARTUP_APPROVED_KEY}" "${APP_EN_NAME}"
+Section /o "开机自动启动（零主窗口静默驻留托盘）" SecAutostart
+  nsExec::ExecToStack /TIMEOUT=8000 '"$INSTDIR\${APP_EXE}" --enable-autostart'
+  Pop $0
+  Pop $1
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "安装${APP_NAME}桌面程序、原生离线推理库、开始菜单入口与系统卸载支持。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "在当前用户桌面创建${APP_NAME}快捷方式。"
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "登录 Windows 后自动在系统托盘静默启动${APP_NAME}。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} "通过登录计划任务在登录 Windows 后与桌面同秒静默驻留托盘启动${APP_NAME}（无主窗口）。"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
-  ; 卸载前先关闭运行中的流语实例，并切出安装目录以释放目录句柄，确保空目录能完整移除
+  ; 卸载前先关闭运行中的流语实例，清理计划任务与旧版自启项，再切出安装目录释放句柄
   !insertmacro StopRunningLiuyu
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+    nsExec::ExecToStack /TIMEOUT=5000 '"$INSTDIR\${APP_EXE}" --disable-autostart'
+    Pop $0
+    Pop $1
+  ${EndIf}
+  nsExec::ExecToStack /TIMEOUT=5000 '"$SYSDIR\schtasks.exe" /Delete /TN "LiuyuAutostart" /F'
+  Pop $0
+  Pop $1
   SetOutPath "$TEMP"
 
   ; 删除程序文件与卸载程序

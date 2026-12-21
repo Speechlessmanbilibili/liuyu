@@ -1,7 +1,7 @@
 //! 流语全局配置模型与原子化 TOML 持久化管理。
 //!
 //! 完全兼容现有 %LOCALAPPDATA%/Liuyu/config.toml（保留用户已配置的 API Key、常用词与 AI 环境清单），
-//! 并支持从旧版平滑迁移到 v8（新增 Gemini 原生音频听写、情绪标签、环境变量零落盘密钥解析与首次引擎引导）。
+//! 并支持从旧版平滑迁移到 v10（纯本地千问 0.6B 极速底模、单份统一热词表、以及云端听音微校对、语境单位与轻量双轨标注）。
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
-pub const CONFIG_VERSION_CURRENT: u32 = 8;
+pub const CONFIG_VERSION_CURRENT: u32 = 10;
 
 /// Gemini 密钥实际来源（仅在运行期解析，环境变量值绝不写回配置文件）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,11 +97,6 @@ where
 /// 解析当前进程的 Gemini API Key（手动非空优先，留空依次读取 GEMINI_API_KEY -> GOOGLE_API_KEY，不落盘）
 pub fn resolve_gemini_api_key(manual_key: &str) -> ResolvedGeminiKey {
     resolve_gemini_api_key_with(manual_key, |name| std::env::var(name).ok())
-}
-
-/// 仅探测当前系统环境变量中是否已配置可用的 Gemini 密钥（不返回密钥明文）
-pub fn detect_gemini_env_source() -> GeminiKeySource {
-    resolve_gemini_api_key("").source
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -239,17 +234,11 @@ fn default_input_method() -> String {
 fn default_clip_delay_ms() -> u64 {
     700
 }
-fn default_stt_engine() -> String {
-    "local_qwen".into()
+fn default_cloud_audio_timeout() -> f32 {
+    6.0
 }
 fn default_gemini_stt_model() -> String {
     "gemini-3.5-flash-lite".into()
-}
-fn default_gemini_stt_timeout() -> f32 {
-    15.0
-}
-fn default_gemini_emotion_mode() -> String {
-    "non_neutral".into()
 }
 fn default_overlay_position() -> String {
     "top_center".into()
@@ -429,40 +418,40 @@ pub struct LiuyuConfig {
     #[serde(default = "default_max_toggle_sec")]
     pub max_toggle_seconds: u64,
 
-    // 语音听写引擎（本地千问离线或 Gemini 原生音频直出）
-    #[serde(default = "default_stt_engine")]
-    pub stt_engine: String, // "local_qwen" | "gemini"
+    // 云端听音增强（本地千问 0.6B 先出初稿，再携原始 WAV 音频做单次最小替换增强）
     #[serde(default = "default_gemini_stt_model")]
     pub gemini_stt_model: String,
-    /// Gemini 原生听写手动 API Key；留空时运行期自动按 GEMINI_API_KEY -> GOOGLE_API_KEY 读取环境变量，绝不把环境变量明文写入本字段
+    /// 云端听音增强手动 API Key；留空时运行期自动按 GEMINI_API_KEY -> GOOGLE_API_KEY 读取环境变量，绝不将环境变量明文落盘
     #[serde(default)]
     pub gemini_stt_api_key: String,
-    #[serde(default = "default_gemini_stt_timeout")]
-    pub gemini_stt_timeout_seconds: f32,
-    /// AI 环境下情绪与语气标签模式："non_neutral"（仅非平静情绪或明显语气）| "always"（每句均标）| "off"（关闭）
-    #[serde(default = "default_gemini_emotion_mode")]
-    pub gemini_emotion_mode: String,
-    /// 日常环境下是否也附加情绪与语气标签（默认关闭，避免日常消息与正式文档混入情绪方括号）
-    #[serde(default = "default_false")]
-    pub gemini_emotion_in_daily: bool,
-    /// 当 Gemini 原生听写失败或断网且本机已下载千问模型时，自动静默回退本地千问不丢话
-    #[serde(default = "default_true")]
-    pub gemini_fallback_to_local: bool,
-    /// 是否启用本地千问内置精选技术热词（与自定义热词严格分离，不影响 Gemini）
+    /// 是否启用本地千问内置精选技术热词（11 条，与用户自定义热词分开开关）
     #[serde(default = "default_true")]
     pub qwen_use_builtin_hotwords: bool,
-    /// Gemini 原生音频听写专属自定义热词（默认为空，无内置冗余词，仅按需填写冷僻或自造词）
-    #[serde(default)]
-    pub gemini_hotwords: Vec<String>,
-    /// 首次引擎引导是否已完成（老配置默认视为已完成，全新未通过安装器预选的首次启动置 false）
-    #[serde(default = "default_true")]
-    pub onboarding_completed: bool,
 
-    // 本地语音识别与词库（hotwords 专指千问用户自定义热词）
+    // 本地千问 0.6B 语音识别与云端听音增强
     #[serde(default)]
     pub qwen_model_dir: String,
+    /// 是否启用云端听音增强（本地千问 0.6B 出初稿后，将原始音频与初稿交由 Gemini 做单次最小替换；无密钥或超时自动零损回退本地原文）
+    #[serde(default = "default_true")]
+    pub cloud_audio_enhance_enabled: bool,
+    /// 云端听音微校对：对照原始音频修正同音错词、漏字与助词“的、地、得”
+    #[serde(default = "default_true")]
+    pub cloud_audio_proofread: bool,
+    /// 按实际语义语境智能切换科技与物理单位（生效时跳过本地机械单位正则，离线自动回退本地安全规则）
+    #[serde(default = "default_true")]
+    pub cloud_audio_semantic_units: bool,
+    /// 轻量双轨声学与语调标注：有表达意图的独立声学分句（【深吸一口气】、【叹气】）与明显影响语义的语调包裹（【……】<……>）
+    #[serde(default = "default_true")]
+    pub cloud_audio_emotion_tags: bool,
+    /// 日常环境下是否也附带声学动作与语调标注（默认仅在 AI 环境开启）
+    #[serde(default = "default_false")]
+    pub cloud_audio_emotion_in_daily: bool,
+    /// 云端听音增强超时上限（秒，超时即零损回退本地初稿）
+    #[serde(default = "default_cloud_audio_timeout")]
+    pub cloud_audio_timeout_seconds: f32,
     #[serde(default = "default_true")]
     pub enable_local_number_norm: bool,
+    /// 用户自定义热词（本地千问与云端听音增强共享同一份，简洁无冗余）
     #[serde(default = "default_hotwords")]
     pub hotwords: Vec<String>,
     #[serde(default)]
@@ -547,17 +536,16 @@ impl Default for LiuyuConfig {
             audio_feedback_volume: default_audio_volume(),
             duck_system_volume: false,
             max_toggle_seconds: default_max_toggle_sec(),
-            stt_engine: default_stt_engine(),
             gemini_stt_model: default_gemini_stt_model(),
             gemini_stt_api_key: String::new(),
-            gemini_stt_timeout_seconds: default_gemini_stt_timeout(),
-            gemini_emotion_mode: default_gemini_emotion_mode(),
-            gemini_emotion_in_daily: false,
-            gemini_fallback_to_local: true,
             qwen_use_builtin_hotwords: true,
-            gemini_hotwords: Vec::new(),
-            onboarding_completed: true,
             qwen_model_dir: String::new(),
+            cloud_audio_enhance_enabled: true,
+            cloud_audio_proofread: true,
+            cloud_audio_semantic_units: true,
+            cloud_audio_emotion_tags: true,
+            cloud_audio_emotion_in_daily: false,
+            cloud_audio_timeout_seconds: default_cloud_audio_timeout(),
             enable_local_number_norm: true,
             hotwords: default_hotwords(),
             word_replacements: HashMap::new(),
@@ -627,10 +615,10 @@ impl LiuyuConfig {
         merged
     }
 
-    /// 汇总 Gemini 原生音频生效热词（零内置冗余，仅含用户自行添加的专属词）
-    pub fn effective_gemini_hotwords(&self) -> Vec<String> {
+    /// 汇总云端听音增强参考热词（零内置冗余，仅含用户自行添加的自定义热词，忽略大小写去重）
+    pub fn effective_cloud_enhance_hotwords(&self) -> Vec<String> {
         let mut merged: Vec<String> = Vec::new();
-        for w in &self.gemini_hotwords {
+        for w in &self.hotwords {
             let trimmed = w.trim();
             if !trimmed.is_empty()
                 && !merged.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
@@ -660,7 +648,7 @@ pub fn get_config_path() -> PathBuf {
     get_app_data_dir().join("config.toml")
 }
 
-/// 线程安全的 TOML 配置读写器（支持旧版 v1～v7 平滑升级至 v8 与临时文件原子替换）
+/// 线程安全的 TOML 配置读写器（支持旧版 v1～v9 平滑升级至 v10 与临时文件原子替换）
 pub struct ConfigManager {
     path: PathBuf,
     inner: RwLock<LiuyuConfig>,
@@ -678,32 +666,8 @@ impl ConfigManager {
 
     fn load_from_path(path: &Path) -> LiuyuConfig {
         if !path.is_file() {
-            let mut cfg = LiuyuConfig::default();
-            // 检查 NSIS 首次安装向导写入的初始引擎选择标记（容错 UTF-8 BOM，且仅在 config.toml 写盘成功后删除标记）
-            let marker = path.with_file_name("install_engine.txt");
-            let mut has_marker = false;
-            if let Ok(raw_marker) = fs::read_to_string(&marker) {
-                has_marker = true;
-                let choice = raw_marker
-                    .trim_start_matches('\u{FEFF}')
-                    .trim()
-                    .to_ascii_lowercase();
-                if choice == "gemini" {
-                    cfg.stt_engine = "gemini".into();
-                    cfg.onboarding_completed = true;
-                } else if choice == "local_qwen" {
-                    cfg.stt_engine = "local_qwen".into();
-                    cfg.onboarding_completed = true;
-                } else {
-                    cfg.onboarding_completed = false;
-                }
-            } else {
-                // 未经过安装向导预选的全新启动：保留主界面轻引导卡供用户一键二选一
-                cfg.onboarding_completed = false;
-            }
-            if Self::write_atomic(path, &cfg).is_ok() && has_marker {
-                let _ = fs::remove_file(&marker);
-            }
+            let cfg = LiuyuConfig::default();
+            let _ = Self::write_atomic(path, &cfg);
             return cfg;
         }
         let Ok(raw_text) = fs::read_to_string(path) else {
@@ -809,30 +773,14 @@ impl ConfigManager {
                 table.insert("save_to_clipboard_on_no_input".into(), true.into());
                 migrated = true;
             }
-            if ver < CONFIG_VERSION_CURRENT {
-                // v8：新增 Gemini 原生音频听写与情绪标签配置，拆分千问与 Gemini 热词及内置/自定义热词；
-                // 老配置升级默认沿用原本地千问并跳过首次引导，同时将历史默认内置词从自定义 hotwords 中剥离
-                table.insert("config_version".into(), (CONFIG_VERSION_CURRENT as i64).into());
-                table.entry("stt_engine").or_insert_with(|| "local_qwen".into());
+            if ver < 8 {
+                // v8：将历史默认内置词从自定义 hotwords 中剥离，与内置精选词开关解耦
                 table
                     .entry("gemini_stt_model")
                     .or_insert_with(|| default_gemini_stt_model().into());
-                table
-                    .entry("gemini_emotion_mode")
-                    .or_insert_with(|| default_gemini_emotion_mode().into());
-                table
-                    .entry("gemini_fallback_to_local")
-                    .or_insert_with(|| true.into());
-                table
-                    .entry("onboarding_completed")
-                    .or_insert_with(|| true.into());
-                table
-                    .entry("gemini_hotwords")
-                    .or_insert_with(|| toml::Value::Array(Vec::new()));
 
                 if let Some(arr) = table.get("hotwords").and_then(|v| v.as_array()).cloned() {
                     if arr.is_empty() {
-                        // 旧配置曾主动清空热词表，尊重原意不强开内置热词
                         table
                             .entry("qwen_use_builtin_hotwords")
                             .or_insert_with(|| false.into());
@@ -860,6 +808,67 @@ impl ConfigManager {
                         .entry("qwen_use_builtin_hotwords")
                         .or_insert_with(|| true.into());
                 }
+                migrated = true;
+            }
+            if ver < CONFIG_VERSION_CURRENT {
+                // v10：回归纯粹本地千问 0.6B 底模，移除冗余的纯 Gemini 直出与 1.7B 双规格字段；
+                // 将旧版 gemini_hotwords 中的自定义词无损合并进统一 hotwords，避免丢失用户词条
+                table.insert("config_version".into(), (CONFIG_VERSION_CURRENT as i64).into());
+                let mut merged_hw: Vec<String> = table
+                    .get("hotwords")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(gem_arr) = table.remove("gemini_hotwords").and_then(|v| v.as_array().cloned()) {
+                    for item in gem_arr {
+                        if let Some(s) = item.as_str() {
+                            let t = s.trim();
+                            if !t.is_empty()
+                                && !merged_hw.iter().any(|x| x.eq_ignore_ascii_case(t))
+                            {
+                                merged_hw.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+                table.insert(
+                    "hotwords".into(),
+                    toml::Value::Array(merged_hw.into_iter().map(toml::Value::String).collect()),
+                );
+                for retired in [
+                    "stt_engine",
+                    "gemini_stt_timeout_seconds",
+                    "gemini_emotion_mode",
+                    "gemini_emotion_in_daily",
+                    "gemini_fallback_to_local",
+                    "onboarding_completed",
+                    "qwen_model_variant",
+                ] {
+                    table.remove(retired);
+                }
+                table
+                    .entry("cloud_audio_enhance_enabled")
+                    .or_insert_with(|| true.into());
+                table
+                    .entry("cloud_audio_proofread")
+                    .or_insert_with(|| true.into());
+                table
+                    .entry("cloud_audio_semantic_units")
+                    .or_insert_with(|| true.into());
+                table
+                    .entry("cloud_audio_emotion_tags")
+                    .or_insert_with(|| true.into());
+                table
+                    .entry("cloud_audio_emotion_in_daily")
+                    .or_insert_with(|| false.into());
+                table
+                    .entry("cloud_audio_timeout_seconds")
+                    .or_insert_with(|| (default_cloud_audio_timeout() as f64).into());
                 migrated = true;
             }
         }
@@ -1012,36 +1021,9 @@ toggle_key = "f8"
     }
 
     #[test]
-    fn test_first_install_marker_selects_gemini_without_writing_env_key() {
+    fn test_v7_to_v10_splits_builtin_and_merges_legacy_gemini_hotwords() {
         let dir = std::env::temp_dir().join(format!(
-            "liuyu_cfg_install_marker_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("install_engine.txt");
-        let path = dir.join("config.toml");
-        fs::write(&marker, "gemini\n").unwrap();
-
-        let mgr = ConfigManager::new(Some(path.clone()));
-        let cfg = mgr.get();
-        assert_eq!(cfg.stt_engine, "gemini");
-        assert!(cfg.onboarding_completed);
-        assert!(cfg.gemini_stt_api_key.is_empty());
-        assert!(!marker.exists());
-
-        // 确认写出的 TOML 不含环境变量密钥明文
-        let saved = fs::read_to_string(&path).unwrap();
-        assert!(saved.contains("stt_engine = \"gemini\""));
-        assert!(saved.contains("gemini_stt_api_key = \"\""));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_v7_to_v8_splits_builtin_and_custom_hotwords() {
-        let dir = std::env::temp_dir().join(format!(
-            "liuyu_cfg_v7_v8_hw_{}",
+            "liuyu_cfg_v7_v10_hw_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1058,11 +1040,57 @@ hotwords = ["Tauri", "React", "TypeScript", "Python", "FastAPI", "GitHub", "流�
         assert_eq!(cfg.config_version, CONFIG_VERSION_CURRENT);
         assert!(cfg.qwen_use_builtin_hotwords);
         assert_eq!(cfg.hotwords, vec!["流语".to_string(), "日常无语者".to_string()]);
-        assert!(cfg.gemini_hotwords.is_empty());
-        assert!(cfg.effective_gemini_hotwords().is_empty());
+        assert_eq!(
+            cfg.effective_cloud_enhance_hotwords(),
+            vec!["流语".to_string(), "日常无语者".to_string()]
+        );
         let qwen_eff = cfg.effective_qwen_hotwords();
         assert!(qwen_eff.iter().any(|w| w == "Rust"));
         assert!(qwen_eff.iter().any(|w| w == "流语"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v9_to_v10_merges_hotwords_and_cleans_retired_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "liuyu_cfg_v9_v10_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let old_toml = r#"
+config_version = 9
+stt_engine = "gemini"
+qwen_model_variant = "1.7b"
+hotwords = ["流语", "春秋兮"]
+gemini_hotwords = ["流语", "日常无语者"]
+gemini_stt_api_key = ""
+"#;
+        fs::write(&path, old_toml).unwrap();
+
+        let mgr = ConfigManager::new(Some(path.clone()));
+        let cfg = mgr.get();
+        assert_eq!(cfg.config_version, CONFIG_VERSION_CURRENT);
+        assert!(cfg.cloud_audio_enhance_enabled);
+        assert!(cfg.cloud_audio_proofread);
+        assert!(cfg.cloud_audio_semantic_units);
+        assert!(cfg.cloud_audio_emotion_tags);
+        assert!(!cfg.cloud_audio_emotion_in_daily);
+        assert_eq!(
+            cfg.hotwords,
+            vec![
+                "流语".to_string(),
+                "春秋兮".to_string(),
+                "日常无语者".to_string()
+            ]
+        );
+        assert_eq!(cfg.effective_cloud_enhance_hotwords(), cfg.hotwords);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("stt_engine"));
+        assert!(!saved.contains("qwen_model_variant"));
+        assert!(!saved.contains("gemini_hotwords"));
 
         let _ = fs::remove_dir_all(&dir);
     }

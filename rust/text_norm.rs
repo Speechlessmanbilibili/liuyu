@@ -470,8 +470,111 @@ fn parse_time_minute(raw: &str) -> Option<u32> {
     (0..=59).contains(&v).then_some(v as u32)
 }
 
-/// 克制型中文数字规范器（Rust 原生实现，支持负向边界手工精确校验）
+/// 校验中文全角方括号内的候选语调或发声动作标签（1～12 个汉字，允许“·”“、”，不含空白、ASCII 或标点）
+pub fn is_valid_bracket_voice_label(raw_label: &str) -> bool {
+    let trimmed = raw_label.trim();
+    if trimmed.contains('【')
+        || trimmed.contains('】')
+        || trimmed.contains('<')
+        || trimmed.contains('>')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return false;
+    }
+    let char_len = trimmed.chars().count();
+    if !(1..=12).contains(&char_len) {
+        return false;
+    }
+    let mut has_cjk = false;
+    for ch in trimmed.chars() {
+        if matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF) {
+            has_cjk = true;
+        } else if matches!(ch, '·' | '、') {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    has_cjk
+}
+
+fn map_text_outside_voice_tags_impl<F>(text: &str, f: &mut F, out: &mut String)
+where
+    F: FnMut(&str) -> String,
+{
+    if !text.contains('【') {
+        out.push_str(&f(text));
+        return;
+    }
+    let mut pos = 0;
+    let mut seg_start = 0;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let Some(rel_open) = rest.find('【') else {
+            break;
+        };
+        let open_abs = pos + rel_open;
+        let after_open_idx = open_abs + '【'.len_utf8();
+        let after_open = &text[after_open_idx..];
+
+        if let Some(rel_close) = after_open.find('】') {
+            let label = &after_open[..rel_close];
+            if is_valid_bracket_voice_label(label) {
+                let bracket_end = after_open_idx + rel_close + '】'.len_utf8();
+                if open_abs > seg_start {
+                    out.push_str(&f(&text[seg_start..open_abs]));
+                }
+                out.push_str(&text[open_abs..bracket_end]);
+
+                // 若紧跟合法的轻量语调包裹 `<分句>`，保留外层 `<` 与 `>`，仅对内部真实口述正文递归执行文本规整
+                let after_bracket = &text[bracket_end..];
+                if let Some(after_lt) = after_bracket.strip_prefix('<') {
+                    if let Some(rel_gt) = after_lt.find('>') {
+                        let inner = &after_lt[..rel_gt];
+                        if !inner.contains('<') && !inner.contains('\n') && !inner.contains('\r') {
+                            out.push('<');
+                            map_text_outside_voice_tags_impl(inner, f, out);
+                            out.push('>');
+                            pos = bracket_end + 1 + rel_gt + 1;
+                            seg_start = pos;
+                            continue;
+                        }
+                    }
+                }
+
+                pos = bracket_end;
+                seg_start = pos;
+                continue;
+            }
+        }
+        pos = after_open_idx;
+    }
+    if seg_start < text.len() {
+        out.push_str(&f(&text[seg_start..]));
+    }
+}
+
+/// 仅对轻量双轨标注（`【动作】` 与 `【语调】<……>`）的标签名与外层界符之外的真实正文执行变换，绝不改动方括号标签内部字符
+pub fn map_text_outside_voice_tags<F>(text: &str, mut f: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    if !text.contains('【') {
+        return f(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    map_text_outside_voice_tags_impl(text, &mut f, &mut out);
+    out
+}
+
+/// 克制型中文数字规范器（默认包含 3 类安全中文科技单位转换，供离线或关闭云端语境单位时兜底）
 pub fn normalize_chinese_numbers(text: &str) -> String {
+    normalize_chinese_numbers_ex(text, true)
+}
+
+/// 可选是否执行本地机械中文科技单位转换的数字规范器（云端大模型已完成语境单位切换时传 false，避免二次冲突）
+pub fn normalize_chinese_numbers_ex(text: &str, convert_cn_tech_units: bool) -> String {
     if text.trim().is_empty() {
         return text.to_string();
     }
@@ -623,89 +726,92 @@ pub fn normalize_chinese_numbers(text: &str) -> String {
         .into_owned();
 
     // 3C. 最纯粹的 3 类多字中文科技单位转标准西文符号（如“二百四十赫兹”→“240 Hz”、“四点一七毫秒”→“4.17 ms”、“五千毫安时”→“5000 mAh”）
-    let snap_u = working.clone();
-    let mut last_unit_replaced_end: Option<usize> = None;
-    working = RE_CN_TECH_UNIT
-        .replace_all(&snap_u, |caps: &Captures| {
-            let m = caps.get(0).unwrap();
-            let unit_cn = &caps[4];
-            let Some(mut symbol) = map_cn_tech_unit(unit_cn) else {
-                return m.as_str().to_string();
-            };
+    // 当云端大模型已按语境完成语义单位切换时跳过本步机械转换，防止违背上下文
+    if convert_cn_tech_units {
+        let snap_u = working.clone();
+        let mut last_unit_replaced_end: Option<usize> = None;
+        working = RE_CN_TECH_UNIT
+            .replace_all(&snap_u, |caps: &Captures| {
+                let m = caps.get(0).unwrap();
+                let unit_cn = &caps[4];
+                let Some(mut symbol) = map_cn_tech_unit(unit_cn) else {
+                    return m.as_str().to_string();
+                };
 
-            let pc = prev_char(&snap_u, m.start());
-            if is_forbidden_prefix(pc)
-                || pc == Some('.')
-                || pc == Some('第')
-                || pc.is_some_and(|c| c.is_ascii_digit())
-            {
-                return m.as_str().to_string();
-            }
-            // 防口语省略“的”导致“跑六十瓦时候”被误拆为“60 Wh候”
-            if unit_cn == "瓦时" && next_char(&snap_u, m.end()) == Some('候') {
-                return m.as_str().to_string();
-            }
-            // 若前导为“数字+点”，避免截断撕裂未转换小数
-            if pc == Some('点') {
-                let before_dot_idx = m.start() - '点'.len_utf8();
-                if prev_char(&snap_u, before_dot_idx)
-                    .is_some_and(|ch| CN_NUM_CHARS.contains(ch) || ch.is_ascii_digit())
+                let pc = prev_char(&snap_u, m.start());
+                if is_forbidden_prefix(pc)
+                    || pc == Some('.')
+                    || pc == Some('第')
+                    || pc.is_some_and(|c| c.is_ascii_digit())
                 {
                     return m.as_str().to_string();
                 }
-            }
-
-            let parsed_num = if let Some(ascii_num) = caps.get(1) {
-                if matches!(pc, Some('第' | '几')) {
-                    None
-                } else {
-                    Some(ascii_num.as_str().to_string())
+                // 防口语省略“的”导致“跑六十瓦时候”被误拆为“60 Wh候”
+                if unit_cn == "瓦时" && next_char(&snap_u, m.end()) == Some('候') {
+                    return m.as_str().to_string();
                 }
-            } else if let Some(cn_dot) = caps.get(2) {
-                let raw_dot = cn_dot.as_str();
-                if is_approx_prefix_for_cn(pc, raw_dot) {
-                    None
-                } else {
-                    parse_dotted_cn_number(raw_dot)
+                // 若前导为“数字+点”，避免截断撕裂未转换小数
+                if pc == Some('点') {
+                    let before_dot_idx = m.start() - '点'.len_utf8();
+                    if prev_char(&snap_u, before_dot_idx)
+                        .is_some_and(|ch| CN_NUM_CHARS.contains(ch) || ch.is_ascii_digit())
+                    {
+                        return m.as_str().to_string();
+                    }
                 }
-            } else if let Some(cn_int) = caps.get(3) {
-                let raw_int = cn_int.as_str();
-                if is_approx_prefix_for_cn(pc, raw_int) {
-                    None
-                } else if (raw_int.contains('万') || raw_int.contains('亿'))
-                    && raw_int
-                        .chars()
-                        .last()
-                        .is_some_and(|c| "一二两三四五六七八九".contains(c))
-                    && split_wan_qian_base_unit(unit_cn).is_some()
-                {
-                    // “一万五千赫兹”将“千”归还数值解析为 15000 Hz；而“一万千赫兹”因末字为“万”保留 10000 kHz
-                    let combined = format!("{raw_int}千");
-                    symbol = split_wan_qian_base_unit(unit_cn).unwrap();
-                    chinese_to_int(&combined).map(|v| v.to_string())
+
+                let parsed_num = if let Some(ascii_num) = caps.get(1) {
+                    if matches!(pc, Some('第' | '几')) {
+                        None
+                    } else {
+                        Some(ascii_num.as_str().to_string())
+                    }
+                } else if let Some(cn_dot) = caps.get(2) {
+                    let raw_dot = cn_dot.as_str();
+                    if is_approx_prefix_for_cn(pc, raw_dot) {
+                        None
+                    } else {
+                        parse_dotted_cn_number(raw_dot)
+                    }
+                } else if let Some(cn_int) = caps.get(3) {
+                    let raw_int = cn_int.as_str();
+                    if is_approx_prefix_for_cn(pc, raw_int) {
+                        None
+                    } else if (raw_int.contains('万') || raw_int.contains('亿'))
+                        && raw_int
+                            .chars()
+                            .last()
+                            .is_some_and(|c| "一二两三四五六七八九".contains(c))
+                        && split_wan_qian_base_unit(unit_cn).is_some()
+                    {
+                        // “一万五千赫兹”将“千”归还数值解析为 15000 Hz；而“一万千赫兹”因末字为“万”保留 10000 kHz
+                        let combined = format!("{raw_int}千");
+                        symbol = split_wan_qian_base_unit(unit_cn).unwrap();
+                        chinese_to_int(&combined).map(|v| v.to_string())
+                    } else {
+                        chinese_to_int(raw_int).map(|v| v.to_string())
+                    }
                 } else {
-                    chinese_to_int(raw_int).map(|v| v.to_string())
+                    None
+                };
+
+                let Some(num_out) = parsed_num else {
+                    return m.as_str().to_string();
+                };
+
+                let adjacent_to_prev_unit = last_unit_replaced_end == Some(m.start())
+                    || pc.is_some_and(|c| c.is_ascii_alphabetic());
+                last_unit_replaced_end = Some(m.end());
+
+                // 若紧邻前一个西文单位连续出现，自动补一个半角空格防粘连
+                if adjacent_to_prev_unit {
+                    format!(" {num_out} {symbol}")
+                } else {
+                    format!("{num_out} {symbol}")
                 }
-            } else {
-                None
-            };
-
-            let Some(num_out) = parsed_num else {
-                return m.as_str().to_string();
-            };
-
-            let adjacent_to_prev_unit = last_unit_replaced_end == Some(m.start())
-                || pc.is_some_and(|c| c.is_ascii_alphabetic());
-            last_unit_replaced_end = Some(m.end());
-
-            // 若紧邻前一个西文单位连续出现，自动补一个半角空格防粘连
-            if adjacent_to_prev_unit {
-                format!(" {num_out} {symbol}")
-            } else {
-                format!("{num_out} {symbol}")
-            }
-        })
-        .into_owned();
+            })
+            .into_owned();
+    }
 
     // 4. 紧跟西文单位符号的数值（排除“五A景区”“三A大作”与紧跟“数字+点”防撕裂）
     let snap_c = working.clone();
@@ -942,5 +1048,30 @@ mod tests {
         assert!(out.contains("FastAPI"));
         assert!(out.contains("GPUI"));
         assert!(out.contains("Codex"));
+    }
+
+    #[test]
+    fn test_voice_tag_safe_mapping_and_unit_bypass() {
+        // 1. 验证跳过本地机械单位转换时，中文单位原样留给云端语义判断，同时保留年份与百分比转换
+        let bypassed = normalize_chinese_numbers_ex(
+            "二零二六年显示器二百四十赫兹，延迟四点一七毫秒，准确率百分之九十五",
+            false,
+        );
+        assert_eq!(
+            bypassed,
+            "2026年显示器二百四十赫兹，延迟4.17毫秒，准确率95%"
+        );
+
+        // 2. 验证标签外文本映射绝不破坏【动作】与【语调】<……>标签名，同时正常规整尖括号内正文
+        let wrapped =
+            "【深吸一口气】行，【质疑升调】<用 github 测二百四十赫兹，【叹气】，结果还行？>";
+        let out = map_text_outside_voice_tags(wrapped, |seg| {
+            let lex = apply_offline_lexicon(seg, &[], &HashMap::new());
+            normalize_chinese_numbers(&lex)
+        });
+        assert_eq!(
+            out,
+            "【深吸一口气】行，【质疑升调】<用 GitHub 测240 Hz，【叹气】，结果还行？>"
+        );
     }
 }

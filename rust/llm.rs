@@ -19,8 +19,12 @@ use serde_json::{json, Value};
 use crate::config::{
     resolve_gemini_api_key, LiuyuConfig, ProfileConfig, ANTI_DOMESTICATION_RULES, LIGHT_FIX_PROMPT,
 };
+use crate::gemini_stt::{sanitize_and_normalize_voice_annotations, strip_all_voice_tags_clean};
 use crate::sherpa::{get_models_root_dir, has_qwen3_files, QWEN3_ASR_ARCHIVE_URL};
-use crate::text_norm::{apply_offline_lexicon, count_text_units, normalize_chinese_numbers};
+use crate::text_norm::{
+    apply_offline_lexicon, count_text_units, is_valid_bracket_voice_label,
+    map_text_outside_voice_tags, normalize_chinese_numbers_ex,
+};
 
 #[derive(Clone, Debug)]
 pub struct PolishResult {
@@ -107,18 +111,35 @@ const DE_PARTICLE_SYSTEM_PROMPT: &str = "\
 2. 严禁修改任何实词与固定词汇中的字（例如：地方、地球、地图、地址、本地、场地、觉得、记得、值得、获得、显得、懂得、使得、目的、的确、有的、总得、懒得、免得、得失、得意）。
 3. 只能输出一个合法 JSON 对象，格式严格为 {\"fixes\":{\"编号\":\"正确单字\"}}；仅包含确实用错且必须改正的编号，替换值只能是 \"的\"、\"地\" 或 \"得\"；若全部正确或拿不准，直接输出 {\"fixes\":{}}。不要输出任何解释或多余内容。";
 
-/// 对原文中每一个“的、地、得”按出现顺序生成 ⟨idx:ch⟩ 编号标注文本及精确字节偏移表
+/// 对原文中每一个“的、地、得”按出现顺序生成 ⟨idx:ch⟩ 编号标注文本及精确字节偏移表（自动跳过 `【动作】` 与 `【语调】` 标签内部）
 pub fn build_de_particle_annotation(text: &str) -> (String, Vec<(usize, char)>) {
     let mut slots = Vec::new();
     let mut annotated = String::with_capacity(text.len() + 32);
-    for (byte_idx, ch) in text.char_indices() {
+    let mut pos = 0;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        if let Some(after_open) = rest.strip_prefix('【') {
+            if let Some(rel_close) = after_open.find('】') {
+                let label = &after_open[..rel_close];
+                if is_valid_bracket_voice_label(label) {
+                    let tag_end = pos + '【'.len_utf8() + rel_close + '】'.len_utf8();
+                    annotated.push_str(&text[pos..tag_end]);
+                    pos = tag_end;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         if matches!(ch, '的' | '地' | '得') {
             let idx = slots.len();
-            slots.push((byte_idx, ch));
+            slots.push((pos, ch));
             annotated.push_str(&format!("⟨{}:{}⟩", idx, ch));
         } else {
             annotated.push(ch);
         }
+        pos += ch.len_utf8();
     }
     (annotated, slots)
 }
@@ -282,7 +303,7 @@ pub fn check_output_guard(source: &str, candidate: &str) -> Result<String, Strin
     Ok(cleaned)
 }
 
-/// 按语义单元上限在句末标点附近拆分超长口述文本
+/// 按语义单元上限在句末标点附近拆分超长口述文本（尽量不在 `【语调】<……>` 轻量化包裹内部拦腰切分）
 pub fn split_text_chunks(text: &str, max_units: usize) -> Vec<String> {
     let limit = max_units.max(120);
     if count_text_units(text) <= limit {
@@ -292,9 +313,61 @@ pub fn split_text_chunks(text: &str, max_units: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cur = String::new();
     let mut char_count = 0usize;
+    let mut pos = 0usize;
 
-    for ch in text.chars() {
+    while pos < text.len() {
+        let rest = &text[pos..];
+        if let Some(after_open) = rest.strip_prefix('【') {
+            if let Some(rel_close) = after_open.find('】') {
+                let label = &after_open[..rel_close];
+                if is_valid_bracket_voice_label(label) {
+                    let bracket_len = '【'.len_utf8() + rel_close + '】'.len_utf8();
+                    let after_bracket = &rest[bracket_len..];
+                    if let Some(after_lt) = after_bracket.strip_prefix('<') {
+                        if let Some(rel_gt) = after_lt.find('>') {
+                            let inner = &after_lt[..rel_gt];
+                            if !inner.contains('<')
+                                && !inner.contains('\n')
+                                && !inner.contains('\r')
+                                && count_text_units(inner) <= limit * 3 / 2
+                            {
+                                let span_len = bracket_len + 1 + rel_gt + 1;
+                                let span = &rest[..span_len];
+                                if !cur.is_empty()
+                                    && count_text_units(&cur) + count_text_units(inner) > limit * 3 / 2
+                                {
+                                    chunks.push(std::mem::take(&mut cur));
+                                    char_count = 0;
+                                }
+                                cur.push_str(span);
+                                pos += span_len;
+                                char_count += span.chars().count();
+                                if count_text_units(&cur) >= limit * 3 / 4
+                                    && inner
+                                        .trim_end()
+                                        .chars()
+                                        .next_back()
+                                        .is_some_and(|c| matches!(c, '。' | '！' | '？' | '；' | ';'))
+                                {
+                                    chunks.push(std::mem::take(&mut cur));
+                                    char_count = 0;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    cur.push_str(&rest[..bracket_len]);
+                    pos += bracket_len;
+                    char_count += label.chars().count() + 2;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         cur.push(ch);
+        pos += ch.len_utf8();
         char_count += 1;
         if matches!(ch, '。' | '！' | '？' | '\n' | ';' | '；') {
             if count_text_units(&cur) >= limit * 3 / 4 {
@@ -312,7 +385,11 @@ pub fn split_text_chunks(text: &str, max_units: usize) -> Vec<String> {
     chunks
 }
 
-fn build_system_prompt(cfg: &LiuyuConfig, profile: &ProfileConfig) -> String {
+fn build_system_prompt(
+    cfg: &LiuyuConfig,
+    profile: &ProfileConfig,
+    preserve_voice_tags: bool,
+) -> String {
     let mut prompt = if cfg.output_mode == "light_fix" {
         LIGHT_FIX_PROMPT.to_string()
     } else {
@@ -337,6 +414,10 @@ fn build_system_prompt(cfg: &LiuyuConfig, profile: &ProfileConfig) -> String {
     if !hotwords.is_empty() {
         prompt.push_str("\n\n专有词表（出现同音或近音词时优先采用下列拼写）：");
         prompt.push_str(&hotwords.join("、"));
+    }
+
+    if preserve_voice_tags {
+        prompt.push_str("\n\n若原文中包含【动作】独立发声标注或【语调】<……>轻量化语调包裹，请完整保留这些标记及其尖括号闭合边界，不要删改或改写方括号内的标签名。");
     }
 
     prompt
@@ -380,6 +461,20 @@ impl LlmPolisher {
         profile: &ProfileConfig,
         is_agent_context: bool,
     ) -> PolishResult {
+        self.process_text_with_options(raw_text, cfg, profile, is_agent_context, false, false)
+            .await
+    }
+
+    /// 完整文本后处理入口：支持在方案 A 云端听音增强已完成后，跳过重复的“的、地、得”二次调用与本地机械中文单位覆盖
+    pub async fn process_text_with_options(
+        &self,
+        raw_text: &str,
+        cfg: &LiuyuConfig,
+        profile: &ProfileConfig,
+        is_agent_context: bool,
+        skip_de_particle_fix: bool,
+        skip_local_cn_tech_units: bool,
+    ) -> PolishResult {
         let started = Instant::now();
         let trimmed = raw_text.trim();
         if trimmed.is_empty() {
@@ -392,29 +487,35 @@ impl LlmPolisher {
             };
         }
 
-        // 1. 先执行词表专有名词纠正与可选的克制中文数字规整（不改写原意，AI 环境同样受益）
+        // 1. 先执行词表专有名词纠正与可选的克制中文数字规整（严格跳过【动作】与【语调】方括号标签内部）
         let effective_hw = cfg.effective_qwen_hotwords();
-        let mut prepared =
-            apply_offline_lexicon(trimmed, &effective_hw, &cfg.word_replacements);
+        let mut prepared = map_text_outside_voice_tags(trimmed, |seg| {
+            apply_offline_lexicon(seg, &effective_hw, &cfg.word_replacements)
+        });
         if cfg.enable_local_number_norm {
-            prepared = normalize_chinese_numbers(&prepared);
+            let convert_cn_units = !skip_local_cn_tech_units;
+            prepared = map_text_outside_voice_tags(&prepared, |seg| {
+                normalize_chinese_numbers_ex(seg, convert_cn_units)
+            });
         }
 
         // 2. AI 环境下开启“完整保留原话”：跳过整段改写，可选按精准编号仅校准“的、地、得”
         if is_agent_context && cfg.preserve_raw_in_agent {
-            if let Some((fixed, count)) = self.fix_de_particles(&prepared, cfg).await {
-                let note = if count > 0 {
-                    format!("AI环境原话（已校准{}处“的、地、得”）", count)
-                } else {
-                    "AI环境已完整保留原话".into()
-                };
-                return PolishResult {
-                    final_text: fixed,
-                    mode: "agent_raw".into(),
-                    used_llm: true,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    note,
-                };
+            if !skip_de_particle_fix {
+                if let Some((fixed, count)) = self.fix_de_particles(&prepared, cfg).await {
+                    let note = if count > 0 {
+                        format!("AI环境原话（已校准{}处“的、地、得”）", count)
+                    } else {
+                        "AI环境已完整保留原话".into()
+                    };
+                    return PolishResult {
+                        final_text: fixed,
+                        mode: "agent_raw".into(),
+                        used_llm: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        note,
+                    };
+                }
             }
             return PolishResult {
                 final_text: prepared,
@@ -427,19 +528,21 @@ impl LlmPolisher {
 
         // 3. 若用户显式选择纯原话模式，可选按编号仅校准“的、地、得”后直接返回
         if !cfg.llm_enabled || cfg.output_mode == "verbatim" {
-            if let Some((fixed, count)) = self.fix_de_particles(&prepared, cfg).await {
-                let note = if count > 0 {
-                    format!("纯原话模式（已校准{}处“的、地、得”）", count)
-                } else {
-                    "纯原话模式".into()
-                };
-                return PolishResult {
-                    final_text: fixed,
-                    mode: "verbatim".into(),
-                    used_llm: true,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    note,
-                };
+            if !skip_de_particle_fix {
+                if let Some((fixed, count)) = self.fix_de_particles(&prepared, cfg).await {
+                    let note = if count > 0 {
+                        format!("纯原话模式（已校准{}处“的、地、得”）", count)
+                    } else {
+                        "纯原话模式".into()
+                    };
+                    return PolishResult {
+                        final_text: fixed,
+                        mode: "verbatim".into(),
+                        used_llm: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        note,
+                    };
+                }
             }
             return PolishResult {
                 final_text: prepared,
@@ -450,8 +553,9 @@ impl LlmPolisher {
             };
         }
 
-        // 极短口令（如“好的”“是的”）保持 0 ms 瞬发直出，避免缺乏上下文的冗余网络往返
-        if count_text_units(&prepared) < cfg.min_units_for_llm {
+        // 极短口令（如“好的”“是的”，剥离闭合语气标签后按正文长度统计）保持 0 ms 瞬发直出，避免缺乏上下文的冗余网络往返
+        let plain_for_count = strip_all_voice_tags_clean(&prepared);
+        if count_text_units(&plain_for_count) < cfg.min_units_for_llm {
             return PolishResult {
                 final_text: prepared,
                 mode: "short_raw".into(),
@@ -461,7 +565,9 @@ impl LlmPolisher {
             };
         }
 
-        let system_prompt = build_system_prompt(cfg, profile);
+        // 仅当输入文本中确实存在云端新增的轻量化双轨标注时才开启保标签指令与重排，避免对无标签日常正文误改“【说明】”等业务方括号
+        let preserve_voice_tags = plain_for_count != prepared;
+        let system_prompt = build_system_prompt(cfg, profile, preserve_voice_tags);
         let chunks = split_text_chunks(&prepared, cfg.chunk_units_limit);
 
         // 4. 尝试首选云端或本地大模型
@@ -477,8 +583,13 @@ impl LlmPolisher {
                 .await
             {
                 Ok(out) => {
+                    let final_out = if preserve_voice_tags {
+                        sanitize_and_normalize_voice_annotations(&out, "", true).0
+                    } else {
+                        out
+                    };
                     return PolishResult {
-                        final_text: out,
+                        final_text: final_out,
                         mode: if primary_needs_key {
                             "llm".into()
                         } else {
@@ -496,8 +607,13 @@ impl LlmPolisher {
                             .polish_chunks(&chunks, &system_prompt, cfg, true)
                             .await
                         {
+                            let final_out = if preserve_voice_tags {
+                                sanitize_and_normalize_voice_annotations(&local_out, "", true).0
+                            } else {
+                                local_out
+                            };
                             return PolishResult {
-                                final_text: local_out,
+                                final_text: final_out,
                                 mode: "local_llm".into(),
                                 used_llm: true,
                                 elapsed_ms: started.elapsed().as_millis() as u64,
@@ -522,8 +638,13 @@ impl LlmPolisher {
                 .polish_chunks(&chunks, &system_prompt, cfg, true)
                 .await
             {
+                let final_out = if preserve_voice_tags {
+                    sanitize_and_normalize_voice_annotations(&local_out, "", true).0
+                } else {
+                    local_out
+                };
                 return PolishResult {
-                    final_text: local_out,
+                    final_text: final_out,
                     mode: "local_llm".into(),
                     used_llm: true,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -1147,7 +1268,7 @@ impl LlmPolisher {
 
         let sample = "嗯那个就是我今天下午大概三点半想先把这个接口文档整理完然后发到群里";
         let profile = test_cfg.get_profile(&test_cfg.default_profile_id);
-        let sys = build_system_prompt(&test_cfg, &profile);
+        let sys = build_system_prompt(&test_cfg, &profile, false);
 
         match self.call_configured_provider(sample, &sys, &test_cfg).await {
             Ok(raw_out) => match check_output_guard(sample, &raw_out) {
@@ -1174,7 +1295,7 @@ impl LlmPolisher {
     }
 }
 
-/// 流式下载并安全解压千问 Qwen3-ASR 0.6B INT8 模型到本地数据目录
+/// 流式下载并安全解压本地千问 Qwen3-ASR 0.6B INT8 模型到本地数据目录
 pub async fn download_qwen3_model<F>(on_progress: F) -> Result<PathBuf, String>
 where
     F: Fn(DownloadProgress) + Send + Sync + 'static,
@@ -1196,6 +1317,8 @@ where
     let archive_path = models_root.join("qwen3-asr-0.6b-int8.tar.bz2.part");
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(45))
+        .user_agent(concat!("LiuyuDesktop/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("创建下载客户端失败：{}", e))?;
 
@@ -1216,14 +1339,24 @@ where
         return Err(format!("模型下载返回异常状态：HTTP {}", resp.status().as_u16()));
     }
 
-    let total = resp.content_length().unwrap_or(0);
+    let expected_len = resp.content_length();
+    let total = expected_len.unwrap_or(0);
     let mut file = File::create(&archive_path).map_err(|e| format!("创建临时压缩包失败：{}", e))?;
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_notify = Instant::now() - Duration::from_secs(1);
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
+    loop {
+        let next_item = match tokio::time::timeout(Duration::from_secs(45), stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                drop(file);
+                let _ = fs::remove_file(&archive_path);
+                return Err("下载模型数据超时（45秒无响应）".to_string());
+            }
+        };
+        let chunk = match next_item {
             Ok(c) => c,
             Err(e) => {
                 drop(file);
@@ -1236,7 +1369,7 @@ where
             let _ = fs::remove_file(&archive_path);
             return Err(format!("写入临时模型文件失败：{}", e));
         }
-        downloaded += chunk.len() as u64;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
 
         if last_notify.elapsed() >= Duration::from_millis(200) {
             last_notify = Instant::now();
@@ -1268,6 +1401,20 @@ where
         return Err(format!("刷新模型文件失败：{}", e));
     }
     drop(file);
+
+    if downloaded == 0 {
+        let _ = fs::remove_file(&archive_path);
+        return Err("下载模型压缩包为空文件（0字节），已终止".to_string());
+    }
+    if let Some(exp) = expected_len {
+        if downloaded != exp {
+            let _ = fs::remove_file(&archive_path);
+            return Err(format!(
+                "模型压缩包大小校验不通过（实际 {} 字节，预期 {} 字节）",
+                downloaded, exp
+            ));
+        }
+    }
 
     on_progress(DownloadProgress {
         phase: "extracting".into(),
@@ -1402,11 +1549,22 @@ mod tests {
         // 验证系统提示词不会重复拼接反驯化规则且不污染 light_fix 模式
         let mut cfg = LiuyuConfig::default();
         let prof = cfg.get_profile("general");
-        let p_polish = build_system_prompt(&cfg, &prof);
+        let p_polish = build_system_prompt(&cfg, &prof, false);
         assert_eq!(p_polish.matches("核心整理纪律").count(), 1);
         cfg.output_mode = "light_fix".into();
-        let p_light = build_system_prompt(&cfg, &prof);
+        let p_light = build_system_prompt(&cfg, &prof, false);
         assert!(!p_light.contains("核心整理纪律"));
+        let p_tagged = build_system_prompt(&cfg, &prof, true);
+        assert!(p_tagged.contains("【动作】"));
+        assert!(p_tagged.contains("【语调】<……>"));
+        // 验证“的、地、得”编号器自动跳过【动作】与【语调】方括号标签内部（如“明显得意”“轻快的笑”）
+        let (ann_tagged, slots_tagged) =
+            build_de_particle_annotation("【明显得意】<他跑的很快，【轻快的笑】>");
+        assert_eq!(slots_tagged.len(), 1);
+        assert_eq!(
+            ann_tagged,
+            "【明显得意】<他跑⟨0:的⟩很快，【轻快的笑】>"
+        );
         // 验证剥离模型回吐的 <TRANSCRIPT> 标签
         assert_eq!(
             strip_model_artifacts("<TRANSCRIPT>\n明天九点开会。\n</TRANSCRIPT>"),

@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -574,7 +574,7 @@ fn open_clipboard_retry() -> bool {
 }
 
 #[cfg(windows)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipboardRead {
     /// 读取到原有文本内容
     Text(String),
@@ -809,9 +809,67 @@ fn send_unicode_typing(text: &str) {
     }
 }
 
+/// 连续剪贴板粘贴最小消化间隔：确保 Chromium、Electron、终端与微信等异步消费完上一条 Ctrl + V 后再改写剪贴板，
+/// 彻底杜绝并发有序队列背靠背排空时第 1 句丢失与第 2 句重复粘贴
+#[cfg(windows)]
+const MIN_CONSECUTIVE_PASTE_GAP: Duration = Duration::from_millis(220);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ClipboardSessionState {
+    last_ctrl_v_at: Option<Instant>,
+    /// 暂存尚未触发自动还原的“用户真实原剪贴板快照 + 当时写入的听写文本”，供连续背靠背粘贴沿用
+    pending_restore: Option<(ClipboardRead, String)>,
+}
+
+#[cfg(windows)]
+impl ClipboardSessionState {
+    fn wait_paste_settle_gap(&self) {
+        if let Some(last) = self.last_ctrl_v_at {
+            let elapsed = last.elapsed();
+            if elapsed < MIN_CONSECUTIVE_PASTE_GAP {
+                thread::sleep(MIN_CONSECUTIVE_PASTE_GAP - elapsed);
+            }
+        }
+    }
+
+    /// 决定连续粘贴链中的“用户原始剪贴板”：
+    /// 若上一条的还原线程尚未执行且系统剪贴板仍停留在上一条听写文本，直接沿用最初捕获的用户原剪贴板，
+    /// 绝不把前一句听写结果误当成原剪贴板；若期间用户已手动复制新内容，则刷新读取最新剪贴板。
+    fn capture_previous_for_chain<FRead, FCur>(
+        &mut self,
+        want_restore: bool,
+        read_fresh: FRead,
+        read_current_text: FCur,
+    ) -> ClipboardRead
+    where
+        FRead: FnOnce() -> ClipboardRead,
+        FCur: FnOnce() -> Option<String>,
+    {
+        if let Some((saved_orig, last_injected)) = self.pending_restore.take() {
+            if !want_restore {
+                return ClipboardRead::OpenFailed;
+            }
+            if read_current_text().as_deref() == Some(last_injected.as_str()) {
+                return saved_orig;
+            }
+            return read_fresh();
+        }
+        if want_restore {
+            read_fresh()
+        } else {
+            ClipboardRead::OpenFailed
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Default)]
+struct ClipboardSessionState;
+
 #[derive(Clone)]
 pub struct TextInjector {
-    lock: Arc<Mutex<()>>,
+    lock: Arc<Mutex<ClipboardSessionState>>,
     seq: Arc<AtomicU64>,
     /// 流语自身当前获焦的 GPUI 输入框非零槽位编号（0 表示无输入框获焦），免疫切换焦点时的 Focus/Blur 乱序
     self_focused_input_slot: Arc<AtomicU64>,
@@ -826,7 +884,7 @@ impl Default for TextInjector {
 impl TextInjector {
     pub fn new() -> Self {
         Self {
-            lock: Arc::new(Mutex::new(())),
+            lock: Arc::new(Mutex::new(ClipboardSessionState::default())),
             seq: Arc::new(AtomicU64::new(0)),
             self_focused_input_slot: Arc::new(AtomicU64::new(0)),
         }
@@ -837,7 +895,7 @@ impl TextInjector {
         Arc::clone(&self.self_focused_input_slot)
     }
 
-    /// 受锁保护地仅将文本留存到剪贴板，并递增 seq 使过往自动还原定时器全部失效
+    /// 受锁保护地仅将文本留存到剪贴板，等待在途粘贴消化完毕并递增 seq 使过往自动还原定时器全部失效
     pub fn save_to_clipboard_only(&self, text: &str) -> bool {
         if text.is_empty() {
             return false;
@@ -848,7 +906,9 @@ impl TextInjector {
         }
         #[cfg(windows)]
         {
-            let _g = self.lock.lock();
+            let mut st = self.lock.lock();
+            st.wait_paste_settle_gap();
+            st.pending_restore = None;
             self.seq.fetch_add(1, Ordering::SeqCst);
             set_clipboard_text(text)
         }
@@ -917,7 +977,7 @@ impl TextInjector {
             }
 
             let (current_seq, previous_clip) = {
-                let _g = self.lock.lock();
+                let mut st = self.lock.lock();
                 if expected_hwnd != 0 && get_foreground_hwnd() != expected_hwnd {
                     return false;
                 }
@@ -934,12 +994,13 @@ impl TextInjector {
                     send_backspaces(del_count);
                     thread::sleep(Duration::from_millis(8));
                 }
+                st.wait_paste_settle_gap();
                 let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let prev = if restore_clipboard {
-                    read_clipboard_state()
-                } else {
-                    ClipboardRead::OpenFailed
-                };
+                let prev = st.capture_previous_for_chain(
+                    restore_clipboard,
+                    read_clipboard_state,
+                    get_clipboard_text,
+                );
                 if !set_clipboard_text(add_text) {
                     let single_line = add_text.replace("\r\n", " ").replace(['\n', '\r'], " ");
                     send_unicode_typing(&single_line);
@@ -947,6 +1008,10 @@ impl TextInjector {
                 }
                 thread::sleep(Duration::from_millis(20));
                 send_ctrl_v();
+                st.last_ctrl_v_at = Some(Instant::now());
+                if restore_clipboard && !matches!(prev, ClipboardRead::OpenFailed) {
+                    st.pending_restore = Some((prev.clone(), add_text.to_string()));
+                }
                 (seq, prev)
             };
 
@@ -1062,13 +1127,15 @@ impl TextInjector {
             }
 
             let (current_seq, previous_clip, fell_back_to_typing) = {
-                let _g = self.lock.lock();
+                let mut st = self.lock.lock();
+                st.wait_paste_settle_gap();
                 let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let prev = if restore_clipboard && !keep_in_clipboard_for_unknown {
-                    read_clipboard_state()
-                } else {
-                    ClipboardRead::OpenFailed
-                };
+                let want_restore = restore_clipboard && !keep_in_clipboard_for_unknown;
+                let prev = st.capture_previous_for_chain(
+                    want_restore,
+                    read_clipboard_state,
+                    get_clipboard_text,
+                );
                 if !set_clipboard_text(text) {
                     let single_line = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
                     send_unicode_typing(&single_line);
@@ -1076,6 +1143,10 @@ impl TextInjector {
                 } else {
                     thread::sleep(Duration::from_millis(20));
                     send_ctrl_v();
+                    st.last_ctrl_v_at = Some(Instant::now());
+                    if want_restore && !matches!(prev, ClipboardRead::OpenFailed) {
+                        st.pending_restore = Some((prev.clone(), text.to_string()));
+                    }
                     (seq, prev, false)
                 }
             };
@@ -1089,10 +1160,14 @@ impl TextInjector {
                 return InjectOutcome::InjectedAndKeptInClipboard;
             }
 
-            // 仅对经典非 Chrome 单行原生框执行短轮询事后核验；确认未写入则跳过还原留存剪贴板
+            // 仅对经典非 Chrome 单行原生框执行短轮询事后核验；确认未写入则跳过还原留存剪贴板并清除挂起还原快照
             if save_to_clipboard_on_no_input {
                 if let Some((pid, before_val)) = verify_snapshot {
                     if !confirm_classic_value_changed(pid, &before_val) {
+                        let mut st = self.lock.lock();
+                        if self.seq.load(Ordering::SeqCst) == current_seq {
+                            st.pending_restore = None;
+                        }
                         return InjectOutcome::SavedToClipboardOnly;
                     }
                 }
@@ -1131,10 +1206,11 @@ impl TextInjector {
         let delay = restore_delay_ms.clamp(120, 4000);
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(delay));
-            let _g = lock.lock();
+            let mut st = lock.lock();
             if seq.load(Ordering::SeqCst) != current_seq {
                 return;
             }
+            st.pending_restore = None;
             if let Some(cur) = get_clipboard_text() {
                 if cur == injected_text {
                     match previous_clip {
@@ -1188,5 +1264,47 @@ mod tests {
         assert!(is_classic_edit_class("Edit"));
         assert!(is_classic_edit_class("RichEditD2DPT"));
         assert!(!is_classic_edit_class("SysListView32"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_clipboard_chain_preserves_original_and_respects_manual_copy() {
+        let mut st = ClipboardSessionState::default();
+
+        // 1. 第 1 句粘贴捕获用户真实原剪贴板
+        let orig = st.capture_previous_for_chain(
+            true,
+            || ClipboardRead::Text("用户真实原剪贴板".into()),
+            || None,
+        );
+        assert_eq!(orig, ClipboardRead::Text("用户真实原剪贴板".into()));
+        st.pending_restore = Some((orig, "第一句听写".into()));
+
+        // 2. 第 2 句紧随其后背靠背排空，此时系统剪贴板仍停留在“第一句听写”：必须沿用“用户真实原剪贴板”而非误把“第一句听写”当原剪贴板
+        let chained = st.capture_previous_for_chain(
+            true,
+            || ClipboardRead::Text("第一句听写".into()),
+            || Some("第一句听写".into()),
+        );
+        assert_eq!(chained, ClipboardRead::Text("用户真实原剪贴板".into()));
+        st.pending_restore = Some((chained, "第二句听写".into()));
+
+        // 3. 若两句间隙中用户手动复制了全新内容，必须尊重用户新复制的内容而非恢复过期旧快照
+        let manual = st.capture_previous_for_chain(
+            true,
+            || ClipboardRead::Text("用户刚手复制的代码".into()),
+            || Some("用户刚手复制的代码".into()),
+        );
+        assert_eq!(manual, ClipboardRead::Text("用户刚手复制的代码".into()));
+        st.pending_restore = Some((manual, "第三句听写".into()));
+
+        // 4. 若当前句为黑盒 Unknown 或关闭还原，清空挂起快照且返回 OpenFailed
+        let skipped = st.capture_previous_for_chain(
+            false,
+            || ClipboardRead::Text("不应读取".into()),
+            || Some("第三句听写".into()),
+        );
+        assert_eq!(skipped, ClipboardRead::OpenFailed);
+        assert!(st.pending_restore.is_none());
     }
 }

@@ -2,13 +2,13 @@
 //!
 //! 核心实时性与并发安全设计：
 //! 1. 按下快捷键后 < 0.1 ms 内先切换状态并广播 UiEvent::OverlayChanged，零轮询唤醒常驻 GPU 的 GPUI 顶部浮条；
-//! 2. 麦克风打开与流式千问转写完全在后台线程异步进行，携带 session_id 防止跨会话误关麦；
+//! 2. 麦克风打开与本地千问 0.6B 转写完全在后台线程异步进行，携带 session_id 防止跨会话误关麦；
 //! 3. 彻底不静音 Windows 系统外放音量（仅尊重用户可选的自身轻提示音）；
-//! 4. 流式打字、最终收尾修正与 Esc 取消共享每会话专属注入协调锁，并在每次退格前实时复核人工按键序号，绝不误删手打文字；
-//! 5. 区分 Esc 主动取消与 Processing 期间提前开启下句，绝不静默丢弃上一句听写成果。
+//! 4. 录音阶段与后台识别/云端听音微校对完全解耦：上一句结束进入后台整理期间，随时按下快捷键可立即开启下一句录音；
+//! 5. 引入单调提交序号 `commit_seq` 与有序进框队列（CommitQueueState）：多句并行识别、绝不丢弃上一句，严格按开口顺序 1 → 2 → 3 顺次进框；若期间已切换至其他窗口，则自动安全留存剪贴板防错窗口误输入。
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::audio::{
     list_input_devices, AudioDeviceInfo, AudioLevel, AudioRecorder, TARGET_SAMPLE_RATE,
 };
-use crate::config::{ConfigManager, LiuyuConfig, ProfileConfig};
+use crate::config::{resolve_gemini_api_key, ConfigManager, LiuyuConfig, ProfileConfig};
 use crate::context::{resolve_context_profile, ForegroundContext};
 use crate::gemini_stt::GeminiSttEngine;
 use crate::hotkeys::{format_hotkey_label, GlobalHotkeyManager, HotkeyConfig, HotkeyEvent};
@@ -30,11 +30,14 @@ use crate::injector::{
 };
 use crate::llm::{download_qwen3_model, ConnectionTestResult, DownloadProgress, LlmPolisher};
 use crate::sherpa::{
-    find_silence_split_point, has_voice_activity, join_transcript_segments, LocalSttEngine,
-    SttStatus,
+    find_silence_split_point, has_voice_activity, join_transcript_segments, LoadForGenOutcome,
+    LocalSttEngine, SttStatus,
 };
-use crate::text_norm::{apply_offline_lexicon, normalize_chinese_numbers};
-use crate::windows_app::play_soft_chime;
+use crate::text_norm::{
+    apply_offline_lexicon, map_text_outside_voice_tags, normalize_chinese_numbers,
+    normalize_chinese_numbers_ex,
+};
+use crate::windows_app::{get_foreground_window_hwnd, play_soft_chime};
 
 fn join_segments_list(segs: &[String]) -> String {
     segs.iter()
@@ -60,7 +63,7 @@ pub struct DictationRecord {
     pub timestamp: String,
     pub raw_text: String,
     pub final_text: String,
-    pub mode: String, // "gemini_agent" | "gemini_daily" | "agent_raw" | "llm" | "local_llm" | "verbatim" | "fallback_raw" | "short_raw"
+    pub mode: String, // "audio_enhance" | "agent_raw" | "llm" | "local_llm" | "verbatim" | "fallback_raw" | "short_raw"
     pub emotion: Option<String>,
     pub app_name: String,
     pub stt_ms: u64,
@@ -92,7 +95,7 @@ pub enum UiEvent {
     Notice { message: String, is_error: bool },
 }
 
-/// 单次听写会话专属的注入协调状态，串行保护流式打字、最终收尾修正与 Esc 取消，彻底杜绝基线错位与重复打字
+/// 单次听写会话专属的注入协调状态，串行保护流式打字、最终收尾修正与 Esc 取消
 struct SessionInjectState {
     /// 已通过 SendInput 真实注入目标输入框的文本基线
     injected_text: String,
@@ -100,7 +103,7 @@ struct SessionInjectState {
     last_injected_keyseq: u64,
     /// 本次会话期间是否检测到主人手动敲击编辑键盘
     user_edited_manually: bool,
-    /// 本次会话是否已被 Esc 显式取消（显式取消才丢弃最终结果）
+    /// 本次会话是否已被 Esc 显式取消
     cancelled: bool,
     /// 流式模式在首次打字前探测到目标属于黑盒 Unknown 窗口，收尾时同步留存剪贴板兜底
     streaming_unknown_target: bool,
@@ -110,13 +113,15 @@ struct ActiveSession {
     session_id: u64,
     hook_gen: u64,
     is_toggle: bool,
+    /// 正在同步排空本会话音频缓冲区，阻止新会话在排空完成前抢先开麦
+    stopping: bool,
     target_hwnd: isize,
     profile: ProfileConfig,
     context: ForegroundContext,
     config_snapshot: LiuyuConfig,
     /// 已锁定切分的音频样本偏移
     cursor_samples: usize,
-    /// 已锁定切分的识别片段（供最终收尾零重算拼接）
+    /// 已锁定切分的识别片段（供流式收尾零重算拼接）
     committed_raw_segments: Vec<String>,
     /// 供顶部浮条和主窗展示的实时文本（与实际注入基线严格解耦）
     preview_text: String,
@@ -126,8 +131,9 @@ struct ActiveSession {
 }
 
 struct RuntimeState {
-    phase: PipelinePhase,
     active: Option<ActiveSession>,
+    /// 最近一次转入后台整理的上下文信息（供 Processing 悬浮条展示应用名与 AI 标识）
+    last_processing_context: Option<(bool, String)>,
     records: VecDeque<DictationRecord>,
     last_final_text: String,
     last_raw_text: String,
@@ -138,13 +144,152 @@ struct RuntimeState {
 impl Default for RuntimeState {
     fn default() -> Self {
         Self {
-            phase: PipelinePhase::Idle,
             active: None,
+            last_processing_context: None,
             records: VecDeque::with_capacity(MAX_RECORDS),
             last_final_text: String::new(),
             last_raw_text: String::new(),
             downloading_model: false,
             monitoring_mic: false,
+        }
+    }
+}
+
+struct ReadyCommitPayload {
+    session_id: u64,
+    target_hwnd: isize,
+    cfg: LiuyuConfig,
+    context: ForegroundContext,
+    inject_coord: Arc<Mutex<SessionInjectState>>,
+    raw_text: String,
+    final_text: String,
+    mode: String,
+    emotion: Option<String>,
+    stt_ms: u64,
+    llm_ms: u64,
+    base_note: String,
+}
+
+enum ReadyCommit {
+    Deliver(Box<ReadyCommitPayload>),
+    Skip { notice_err: Option<String> },
+}
+
+/// 严格按单调提交序号 `1 → 2 → 3` 顺序排空的并发提交队列
+struct CommitQueueState<T> {
+    next_seq: u64,
+    ready: BTreeMap<u64, T>,
+    draining: bool,
+}
+
+impl<T> CommitQueueState<T> {
+    fn new() -> Self {
+        Self {
+            next_seq: 1,
+            ready: BTreeMap::new(),
+            draining: false,
+        }
+    }
+
+    /// 投递一条已完成项；若当前尚无线程在排空且已就绪队首序号，则认领排空权返回 true
+    fn insert_and_try_claim_drain(&mut self, seq: u64, item: T) -> bool {
+        self.ready.insert(seq, item);
+        if self.draining || !self.ready.contains_key(&self.next_seq) {
+            return false;
+        }
+        self.draining = true;
+        true
+    }
+
+    /// 弹出当前队首项并推进 `next_seq`；若队首尚未就绪则释放排空权并返回 None
+    fn pop_next_or_release(&mut self) -> Option<T> {
+        if let Some(item) = self.ready.remove(&self.next_seq) {
+            self.next_seq = self.next_seq.saturating_add(1);
+            Some(item)
+        } else {
+            self.draining = false;
+            None
+        }
+    }
+}
+
+/// RAII 兜底守卫：确保后台识别线程无论提前返回、空音频还是意外 panic，均会按序交还提交槽位，绝不卡死后续句子
+struct CommitSlotGuard {
+    pipeline: Arc<DictationPipeline>,
+    commit_seq: u64,
+    submitted: bool,
+}
+
+impl CommitSlotGuard {
+    fn new(pipeline: Arc<DictationPipeline>, commit_seq: u64) -> Self {
+        Self {
+            pipeline,
+            commit_seq,
+            submitted: false,
+        }
+    }
+
+    fn submit(mut self, item: ReadyCommit) {
+        self.submitted = true;
+        self.pipeline.submit_and_drain_commit(self.commit_seq, item);
+    }
+}
+
+impl Drop for CommitSlotGuard {
+    fn drop(&mut self) {
+        if !self.submitted {
+            self.pipeline.submit_and_drain_commit(
+                self.commit_seq,
+                ReadyCommit::Skip { notice_err: None },
+            );
+        }
+    }
+}
+
+/// RAII 待提交计数扣减守卫：确保 `execute_ready_commit` 无论提前返回还是意外 panic 均必扣减 `pending_commits` 并刷新浮条，绝不滞留 Processing
+struct PendingCommitGuard<'a> {
+    pipeline: &'a DictationPipeline,
+    active: bool,
+}
+
+impl<'a> PendingCommitGuard<'a> {
+    fn new(pipeline: &'a DictationPipeline) -> Self {
+        Self {
+            pipeline,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingCommitGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.pipeline.decrement_pending_commit();
+            self.pipeline.emit_overlay();
+        }
+    }
+}
+
+/// RAII 排空标志复位守卫：防止排空期间意外 panic 导致 `draining` 永久卡在 true
+struct DrainReleaseGuard<'a> {
+    queue: &'a Mutex<CommitQueueState<ReadyCommit>>,
+    active: bool,
+}
+
+impl<'a> DrainReleaseGuard<'a> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DrainReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.queue.lock().draining = false;
         }
     }
 }
@@ -160,9 +305,11 @@ pub struct DictationPipeline {
     pub tokio_rt: Arc<Runtime>,
     hotkeys: Mutex<Option<Arc<GlobalHotkeyManager>>>,
     state: Mutex<RuntimeState>,
+    commit_queue: Mutex<CommitQueueState<ReadyCommit>>,
     session_counter: AtomicU64,
+    commit_seq_counter: AtomicU64,
+    pending_commits: AtomicUsize,
     record_counter: AtomicU64,
-    stt_lifecycle_gen: AtomicU64,
     shutting_down: AtomicBool,
     ui_tx: UnboundedSender<UiEvent>,
 }
@@ -208,9 +355,11 @@ impl DictationPipeline {
             tokio_rt,
             hotkeys: Mutex::new(None),
             state: Mutex::new(RuntimeState::default()),
+            commit_queue: Mutex::new(CommitQueueState::new()),
             session_counter: AtomicU64::new(0),
+            commit_seq_counter: AtomicU64::new(0),
+            pending_commits: AtomicUsize::new(0),
             record_counter: AtomicU64::new(0),
-            stt_lifecycle_gen: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             ui_tx,
         });
@@ -230,12 +379,20 @@ impl DictationPipeline {
         })?);
         *pipeline.hotkeys.lock() = Some(hk_mgr);
 
-        // 仅当当前选用本地千问引擎时才在后台预热千问模型；选用 Gemini 原生听写时零模型内存开销启动
-        if cfg.stt_engine != "gemini" {
-            pipeline.spawn_preload_stt();
-        }
+        // 后台预热本地千问 Qwen3-ASR 0.6B 模型
+        pipeline.spawn_preload_stt();
 
         Ok((pipeline, ui_rx))
+    }
+
+    fn current_phase_locked(&self, st: &RuntimeState) -> PipelinePhase {
+        if st.active.as_ref().is_some_and(|a| !a.stopping) {
+            PipelinePhase::Recording
+        } else if st.active.is_some() || self.pending_commits.load(Ordering::Acquire) > 0 {
+            PipelinePhase::Processing
+        } else {
+            PipelinePhase::Idle
+        }
     }
 
     fn current_user_keystroke_seq(&self) -> u64 {
@@ -247,83 +404,96 @@ impl DictationPipeline {
     }
 
     pub fn spawn_preload_stt(self: &Arc<Self>) {
-        let lifecycle_gen = self.stt_lifecycle_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        // 在 meta 锁内原子递增世代并置位 loading，先入队 pending 再派生后台线程；
+        // 后台线程直接广播同锁构建的本世代状态，绝不再二次调 get_status()，彻底杜绝偷读新世代号
+        let (lifecycle_gen, pending_status) = self.stt.begin_preload();
+        let _ = self.ui_tx.send(UiEvent::SttStatusChanged(pending_status));
+
         let p = Arc::clone(self);
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("liuyu-stt-preload".into())
             .spawn(move || {
-                if p.shutting_down.load(Ordering::Acquire)
-                    || p.stt_lifecycle_gen.load(Ordering::Acquire) != lifecycle_gen
-                    || p.config.get().stt_engine == "gemini"
-                {
-                    return;
-                }
-                p.stt.mark_loading_pending();
-                let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-                let _ = p.stt.ensure_loaded_if(|| {
+                match p.stt.ensure_loaded_for_gen(lifecycle_gen, || {
                     !p.shutting_down.load(Ordering::Acquire)
-                        && p.stt_lifecycle_gen.load(Ordering::Acquire) == lifecycle_gen
-                        && p.config.get().stt_engine != "gemini"
-                });
-                let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-            })
-            .ok();
+                }) {
+                    LoadForGenOutcome::Loaded(st) | LoadForGenOutcome::Failed(_, st) => {
+                        let _ = p.ui_tx.send(UiEvent::SttStatusChanged(st));
+                    }
+                    LoadForGenOutcome::Skipped => {}
+                }
+            });
+        if spawned.is_err() {
+            if let Some(st) = self.stt.abort_lifecycle_if_current(lifecycle_gen) {
+                let _ = self.ui_tx.send(UiEvent::SttStatusChanged(st));
+            }
+        }
     }
 
-    /// 切换到 Gemini 原生听写（或完成临时回退）时在后台按世代安全卸载本地千问句柄释放约 1 GB 内存
-    pub fn spawn_unload_stt(self: &Arc<Self>) {
-        let lifecycle_gen = self.stt_lifecycle_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    /// 当用户将自定义模型目录指向未就绪路径时，按原子世代同步广播 `loading = false` 并在后台安全卸载旧句柄释放内存
+    fn spawn_unload_stt_if_not_ready(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let (lifecycle_gen, unloaded_pending_status) = self.stt.begin_unload();
+        let _ = self
+            .ui_tx
+            .send(UiEvent::SttStatusChanged(unloaded_pending_status));
         let p = Arc::clone(self);
-        thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("liuyu-stt-unload".into())
             .spawn(move || {
-                if p.shutting_down.load(Ordering::Acquire) {
-                    return;
+                if let Some(st) = p.stt.unload_for_gen(lifecycle_gen, |model_ready| {
+                    !p.shutting_down.load(Ordering::Acquire) && !model_ready
+                }) {
+                    let _ = p.ui_tx.send(UiEvent::SttStatusChanged(st));
                 }
-                p.stt.unload_if(|| {
-                    !p.shutting_down.load(Ordering::Acquire)
-                        && p.stt_lifecycle_gen.load(Ordering::Acquire) == lifecycle_gen
-                        && p.config.get().stt_engine == "gemini"
-                });
-                let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-            })
-            .ok();
+            });
     }
 
-    /// 强制卸载现有识别器句柄并在后台重新加载（在 runtime 锁内二次校验世代与引擎，杜绝切往 Gemini 后仍驻留千问）
+    /// 强制卸载现有识别器句柄并在后台重新加载本地千问 0.6B 模型（全链路受原子世代保护）
     pub fn spawn_force_reload_stt(self: &Arc<Self>) {
-        let lifecycle_gen = self.stt_lifecycle_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let (lifecycle_gen, pending_status) = self.stt.begin_force_reload();
+        let _ = self.ui_tx.send(UiEvent::SttStatusChanged(pending_status));
+
         let p = Arc::clone(self);
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("liuyu-stt-reload".into())
             .spawn(move || {
-                if p.shutting_down.load(Ordering::Acquire)
-                    || p.stt_lifecycle_gen.load(Ordering::Acquire) != lifecycle_gen
-                    || p.config.get().stt_engine == "gemini"
-                {
-                    return;
-                }
-                p.stt.mark_force_reload_pending();
-                let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-                let res = p.stt.ensure_loaded_if(|| {
+                match p.stt.ensure_loaded_for_gen(lifecycle_gen, || {
                     !p.shutting_down.load(Ordering::Acquire)
-                        && p.stt_lifecycle_gen.load(Ordering::Acquire) == lifecycle_gen
-                        && p.config.get().stt_engine != "gemini"
-                });
-                let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-                if let Err(err) = res {
-                    let _ = p.ui_tx.send(UiEvent::Notice {
-                        message: err,
-                        is_error: true,
-                    });
+                }) {
+                    LoadForGenOutcome::Loaded(st) => {
+                        let _ = p.ui_tx.send(UiEvent::SttStatusChanged(st));
+                    }
+                    LoadForGenOutcome::Failed(err, st) => {
+                        let _ = p.ui_tx.send(UiEvent::SttStatusChanged(st));
+                        if p.stt.is_lifecycle_current(lifecycle_gen) {
+                            let _ = p.ui_tx.send(UiEvent::Notice {
+                                message: err,
+                                is_error: true,
+                            });
+                        }
+                    }
+                    LoadForGenOutcome::Skipped => {}
                 }
-            })
-            .ok();
+            });
+        if spawned.is_err() {
+            if let Some(st) = self.stt.abort_lifecycle_if_current(lifecycle_gen) {
+                let _ = self.ui_tx.send(UiEvent::SttStatusChanged(st));
+            }
+        }
     }
 
     pub fn get_overlay_snapshot(&self) -> OverlaySnapshot {
         let cfg = self.config.get();
         let st = self.state.lock();
+        let phase = self.current_phase_locked(&st);
         if let Some(sess) = &st.active {
             let stop_hint = if sess.is_toggle {
                 format!(
@@ -337,7 +507,7 @@ impl DictationPipeline {
                 )
             };
             OverlaySnapshot {
-                phase: st.phase,
+                phase,
                 is_agent_context: sess.context.is_agent_context,
                 app_name: sess.context.process_name.clone(),
                 stop_hint,
@@ -346,9 +516,24 @@ impl DictationPipeline {
                 overlay_show_preview: cfg.overlay_show_preview,
                 overlay_position: cfg.overlay_position.clone(),
             }
+        } else if phase == PipelinePhase::Processing {
+            let (is_agent, app_name) = st
+                .last_processing_context
+                .clone()
+                .unwrap_or((false, String::new()));
+            OverlaySnapshot {
+                phase,
+                is_agent_context: is_agent,
+                app_name,
+                stop_hint: String::new(),
+                preview_text: String::new(),
+                show_overlay: cfg.show_overlay,
+                overlay_show_preview: cfg.overlay_show_preview,
+                overlay_position: cfg.overlay_position.clone(),
+            }
         } else {
             OverlaySnapshot {
-                phase: st.phase,
+                phase: PipelinePhase::Idle,
                 is_agent_context: false,
                 app_name: String::new(),
                 stop_hint: String::new(),
@@ -383,7 +568,7 @@ impl DictationPipeline {
         Ok(())
     }
 
-    /// 原子更新配置，仅在相关配置确实变更时联动快捷键、麦克风或千问模型
+    /// 原子更新配置，仅在相关配置确实变更时联动快捷键、麦克风或千问 0.6B 模型
     pub fn update_config<F>(self: &Arc<Self>, mutate: F) -> Result<LiuyuConfig, String>
     where
         F: FnOnce(&mut LiuyuConfig),
@@ -391,7 +576,7 @@ impl DictationPipeline {
         let prev = self.config.get();
         let next = self.config.update(mutate)?;
 
-        // 1. 快捷键配置热更新：先更新钩子配置并递增世代，再平稳取消当前录音，彻底杜绝切模式竞态与锁死
+        // 1. 快捷键配置热更新：先更新钩子配置并递增世代，再平稳取消当前录音
         if prev.recording_mode != next.recording_mode
             || prev.push_to_talk_key != next.push_to_talk_key
             || prev.paste_last_key != next.paste_last_key
@@ -405,7 +590,8 @@ impl DictationPipeline {
                     paste_last_raw_key: next.paste_last_raw_key.clone(),
                 });
             }
-            if self.state.lock().phase == PipelinePhase::Recording {
+            let is_recording = self.state.lock().active.as_ref().is_some_and(|a| !a.stopping);
+            if is_recording {
                 self.cancel_recording_internal(0, false);
             }
         }
@@ -429,17 +615,15 @@ impl DictationPipeline {
             }
         }
 
-        // 3. 联动听写引擎切换与本地千问按需加载/卸载（Gemini 模式下不占用本地千问常驻内存）
+        // 3. 联动本地千问 0.6B 路径与热词热更新（由 spawn_preload_stt / spawn_unload_stt_if_not_ready 原子广播权威状态，避免前置中间态抖动）
         let qwen_hw = next.effective_qwen_hotwords();
         let stt_settings_changed = self.stt.update_settings(&next.qwen_model_dir, &qwen_hw);
-        if prev.stt_engine != next.stt_engine {
-            if next.stt_engine == "gemini" {
-                self.spawn_unload_stt();
-            } else {
+        if stt_settings_changed {
+            if self.stt.get_status().model_ready {
                 self.spawn_preload_stt();
+            } else {
+                self.spawn_unload_stt_if_not_ready();
             }
-        } else if stt_settings_changed && next.stt_engine != "gemini" {
-            self.spawn_preload_stt();
         }
 
         let _ = self.ui_tx.send(UiEvent::ConfigChanged(next.clone()));
@@ -447,7 +631,7 @@ impl DictationPipeline {
         Ok(next)
     }
 
-    /// 异步测试 Gemini 原生音频听写接口连通性与耗时（不阻塞 GPUI 主线程）
+    /// 异步测试 Gemini 云端听音微校对接口连通性与耗时（不阻塞 GPUI 主线程）
     pub fn run_test_gemini_stt<F>(self: &Arc<Self>, on_done: F)
     where
         F: FnOnce(ConnectionTestResult) + Send + 'static,
@@ -460,7 +644,7 @@ impl DictationPipeline {
         });
     }
 
-    /// 异步测试大模型连通性（不阻塞 GPUI 主线程）
+    /// 异步测试日常润色大模型连通性（不阻塞 GPUI 主线程）
     pub fn run_test_llm_connection<F>(self: &Arc<Self>, on_done: F)
     where
         F: FnOnce(ConnectionTestResult) + Send + 'static,
@@ -473,7 +657,7 @@ impl DictationPipeline {
         });
     }
 
-    /// 启动千问模型下载并在完成后自动预热加载
+    /// 启动本地千问 Qwen3-ASR 0.6B 模型下载并在完成后自动预热加载
     pub fn start_model_download(self: &Arc<Self>) -> Result<(), String> {
         {
             let mut st = self.state.lock();
@@ -494,11 +678,7 @@ impl DictationPipeline {
             p.state.lock().downloading_model = false;
             match res {
                 Ok(_dir) => {
-                    if p.config.get().stt_engine != "gemini" {
-                        p.spawn_preload_stt();
-                    } else {
-                        let _ = tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-                    }
+                    p.spawn_preload_stt();
                 }
                 Err(e) => {
                     let _ = tx.send(UiEvent::DownloadProgress(DownloadProgress {
@@ -523,7 +703,9 @@ impl DictationPipeline {
                 self.start_recording(is_toggle, hook_gen)
             }
             HotkeyEvent::PromoteToToggle { hook_gen } => self.promote_to_toggle(hook_gen),
-            HotkeyEvent::StopRecording { hook_gen } => self.stop_recording_internal(hook_gen, false),
+            HotkeyEvent::StopRecording { hook_gen } => {
+                self.stop_recording_internal(hook_gen, false)
+            }
             HotkeyEvent::CancelRecording { hook_gen } => {
                 self.cancel_recording_internal(hook_gen, false)
             }
@@ -535,16 +717,14 @@ impl DictationPipeline {
     /// 智能单键模式下短按松手后自动升格为免手按切换态（激活最长录音保护）
     fn promote_to_toggle(&self, hook_gen: u64) {
         let mut st = self.state.lock();
-        if st.phase == PipelinePhase::Recording {
-            if let Some(sess) = &mut st.active {
-                if sess.hook_gen == hook_gen {
-                    sess.is_toggle = true;
-                }
+        if let Some(sess) = &mut st.active {
+            if !sess.stopping && sess.hook_gen == hook_gen {
+                sess.is_toggle = true;
             }
         }
     }
 
-    /// 极速启动听写：先在 < 0.1 ms 内点亮常驻 GPU 的顶部浮条，再由后台线程并行为麦克风开流
+    /// 极速启动听写：即使上一句仍在后台识别整理，也可在 < 0.1 ms 内点亮顶部浮条并立即开启下一句录音
     pub fn start_recording(self: &Arc<Self>, is_toggle: bool, hook_gen: u64) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
@@ -553,35 +733,45 @@ impl DictationPipeline {
         let (target_hwnd, profile, context) = resolve_context_profile(&cfg);
         let init_keyseq = self.current_user_keystroke_seq();
 
-        let (session_id, inject_coord) = {
+        let start_slot = {
             let mut st = self.state.lock();
-            if st.phase == PipelinePhase::Recording {
-                return;
+            if st.active.is_some() {
+                None
+            } else {
+                let sid = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                let coord = Arc::new(Mutex::new(SessionInjectState {
+                    injected_text: String::new(),
+                    last_injected_keyseq: init_keyseq,
+                    user_edited_manually: false,
+                    cancelled: false,
+                    streaming_unknown_target: false,
+                }));
+                st.active = Some(ActiveSession {
+                    session_id: sid,
+                    hook_gen,
+                    is_toggle,
+                    stopping: false,
+                    target_hwnd,
+                    profile,
+                    context,
+                    config_snapshot: cfg.clone(),
+                    cursor_samples: 0,
+                    committed_raw_segments: Vec::new(),
+                    preview_text: String::new(),
+                    inject_coord: Arc::clone(&coord),
+                    started_at: Instant::now(),
+                });
+                Some((sid, coord))
             }
-            let sid = self.session_counter.fetch_add(1, Ordering::AcqRel) + 1;
-            let coord = Arc::new(Mutex::new(SessionInjectState {
-                injected_text: String::new(),
-                last_injected_keyseq: init_keyseq,
-                user_edited_manually: false,
-                cancelled: false,
-                streaming_unknown_target: false,
-            }));
-            st.phase = PipelinePhase::Recording;
-            st.active = Some(ActiveSession {
-                session_id: sid,
-                hook_gen,
-                is_toggle,
-                target_hwnd,
-                profile,
-                context,
-                config_snapshot: cfg.clone(),
-                cursor_samples: 0,
-                committed_raw_segments: Vec::new(),
-                preview_text: String::new(),
-                inject_coord: Arc::clone(&coord),
-                started_at: Instant::now(),
-            });
-            (sid, coord)
+        };
+        let Some((session_id, inject_coord)) = start_slot else {
+            // 若旧会话正处于数十毫秒音频排空窗口期导致本次启动被拒，立即反向复位键盘钩子态，杜绝下次按键脱节卡死
+            if hook_gen != 0 {
+                if let Some(hk) = self.hotkeys.lock().as_ref() {
+                    hk.sync_recording_active_if_gen(hook_gen, false);
+                }
+            }
+            return;
         };
 
         // 1. 第一时间推送 Recording 状态给常驻 GPUI 浮条（0 ms 零轮询直接唤醒 GPU 渲染）
@@ -592,17 +782,18 @@ impl DictationPipeline {
             play_soft_chime(true, cfg.audio_feedback_volume);
         }
 
-        // 3. 在专属会话线程中立刻打开麦克风并运行边说边进框流式循环
+        // 3. 在专属会话线程中立刻打开麦克风并运行录音监控循环
         let p = Arc::clone(self);
         let max_toggle_sec = cfg.max_toggle_seconds.clamp(30, 1800);
         thread::Builder::new()
             .name(format!("liuyu-rec-{}", session_id))
             .spawn(move || {
-                // 开麦前先快速核验本会话尚未被快速取消或取代
                 {
                     let st = p.state.lock();
-                    if st.phase != PipelinePhase::Recording
-                        || st.active.as_ref().map(|a| a.session_id) != Some(session_id)
+                    if st
+                        .active
+                        .as_ref()
+                        .is_none_or(|a| a.session_id != session_id || a.stopping)
                     {
                         return;
                     }
@@ -611,8 +802,11 @@ impl DictationPipeline {
                 if let Err(err) = p.audio.start_recording(session_id) {
                     let still_same = {
                         let mut st = p.state.lock();
-                        if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
-                            st.phase = PipelinePhase::Idle;
+                        if st
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.session_id == session_id && !a.stopping)
+                        {
                             st.active = None;
                             true
                         } else {
@@ -635,8 +829,10 @@ impl DictationPipeline {
                 // 若开麦耗时期间用户已经松手结束或取消，仅取消本 session_id，绝不误杀新会话麦克风
                 {
                     let st = p.state.lock();
-                    if st.phase != PipelinePhase::Recording
-                        || st.active.as_ref().map(|a| a.session_id) != Some(session_id)
+                    if st
+                        .active
+                        .as_ref()
+                        .is_none_or(|a| a.session_id != session_id || a.stopping)
                     {
                         drop(st);
                         p.audio.cancel_recording(session_id);
@@ -666,13 +862,10 @@ impl DictationPipeline {
 
             let (cfg, cursor, is_toggle, hook_gen, target_hwnd, started_at) = {
                 let st = self.state.lock();
-                if st.phase != PipelinePhase::Recording {
-                    return;
-                }
                 let Some(sess) = &st.active else {
                     return;
                 };
-                if sess.session_id != session_id {
+                if sess.session_id != session_id || sess.stopping {
                     return;
                 }
                 (
@@ -685,15 +878,14 @@ impl DictationPipeline {
                 )
             };
 
-            // 免手按模式达到最大时长保护时自动平稳结束（需按世代反向同步复位钩子态）
+            // 免手按模式达到最大时长保护时自动平稳结束（按世代反向同步复位钩子态）
             if is_toggle && started_at.elapsed() >= Duration::from_secs(max_toggle_sec) {
                 self.stop_recording_internal(hook_gen, true);
                 return;
             }
 
-            // 说完统一进框模式（默认）或 Gemini 原生音频模式：录音期间不做任何中途本地转写，
-            // 保持 0% 录音期推理开销，等用户按下停止键后再一次性精准识别并干干净净进框
-            if cfg.delivery_mode != "streaming" || cfg.stt_engine == "gemini" {
+            // 说完统一进框模式（默认）：录音期间不做中途转写，保持 0% 录音期推理开销
+            if cfg.delivery_mode != "streaming" {
                 continue;
             }
 
@@ -708,11 +900,10 @@ impl DictationPipeline {
 
             let active_slice = &snapshot[cursor..];
             if !has_voice_activity(active_slice, TARGET_SAMPLE_RATE as i32) {
-                // 即使连续 14 秒静音也推进游标，避免长静音累积导致后续延迟
                 if active_slice.len() >= STREAMING_ROLLOVER_SAMPLES {
                     let mut st = self.state.lock();
                     if let Some(sess) = &mut st.active {
-                        if sess.session_id == session_id {
+                        if sess.session_id == session_id && !sess.stopping {
                             sess.cursor_samples = snapshot.len();
                         }
                     }
@@ -720,7 +911,6 @@ impl DictationPipeline {
                 continue;
             }
 
-            // 检查是否达到 14 秒滚动上限或 6 秒后的自然短停顿，进行前置切片锁定
             let mut rolled_chunk: Option<(usize, Vec<f32>)> = None;
             if active_slice.len() >= STREAMING_ROLLOVER_SAMPLES {
                 let split_rel =
@@ -744,9 +934,8 @@ impl DictationPipeline {
                 if let Ok(res) = self.stt.transcribe(&locked_audio) {
                     let seg_text = res.text.trim().to_string();
                     let mut st = self.state.lock();
-                    let is_rec = st.phase == PipelinePhase::Recording;
                     if let Some(sess) = &mut st.active {
-                        if sess.session_id == session_id && is_rec {
+                        if sess.session_id == session_id && !sess.stopping {
                             sess.cursor_samples = new_cursor;
                             if !seg_text.is_empty() {
                                 sess.committed_raw_segments.push(seg_text);
@@ -760,16 +949,12 @@ impl DictationPipeline {
                 }
             }
 
-            // 重新获取当前活跃段进行增量预览与实时进框
             let (cur_cursor, committed_segs) = {
                 let st = self.state.lock();
-                if st.phase != PipelinePhase::Recording {
-                    return;
-                }
                 let Some(sess) = &st.active else {
                     return;
                 };
-                if sess.session_id != session_id {
+                if sess.session_id != session_id || sess.stopping {
                     return;
                 }
                 (sess.cursor_samples, sess.committed_raw_segments.clone())
@@ -800,7 +985,6 @@ impl DictationPipeline {
                 continue;
             }
 
-            // 预览与实时进框词表及可选数字规整（AI 环境同样遵循本地克制数字规范开关）
             let qwen_hw = cfg.effective_qwen_hotwords();
             let mut display_text =
                 apply_offline_lexicon(&raw_preview, &qwen_hw, &cfg.word_replacements);
@@ -808,25 +992,19 @@ impl DictationPipeline {
                 display_text = normalize_chinese_numbers(&display_text);
             }
 
-            // 更新 preview 轨并刷新浮条
             {
                 let mut st = self.state.lock();
-                if st.phase != PipelinePhase::Recording {
-                    return;
-                }
                 let Some(sess) = &mut st.active else {
                     return;
                 };
-                if sess.session_id != session_id {
+                if sess.session_id != session_id || sess.stopping {
                     return;
                 }
                 sess.preview_text = display_text.clone();
             }
             self.emit_overlay();
 
-            // 在会话专属注入协调锁下执行流式原地打字，与收尾修正、Esc 取消严格串行互斥
             if cfg.delivery_mode == "streaming" {
-                // 若开启了防丢字留存保护，首次尝试流式打字前先三档探测：明确非输入区直接拦截，黑盒 Unknown 标记待收尾留存剪贴板兜底
                 let mut is_unknown_target = false;
                 if cfg.save_to_clipboard_on_no_input {
                     let probe = *streaming_target_probe.get_or_insert_with(|| {
@@ -842,11 +1020,11 @@ impl DictationPipeline {
                 if is_unknown_target {
                     coord.streaming_unknown_target = true;
                 }
-                // 再次确认会话仍处于活跃录音且未被取消
                 let still_recording = {
                     let st = self.state.lock();
-                    st.phase == PipelinePhase::Recording
-                        && st.active.as_ref().map(|a| a.session_id) == Some(session_id)
+                    st.active
+                        .as_ref()
+                        .is_some_and(|a| a.session_id == session_id && !a.stopping)
                 };
                 if !still_recording || coord.cancelled || coord.user_edited_manually {
                     continue;
@@ -861,8 +1039,6 @@ impl DictationPipeline {
                 {
                     continue;
                 }
-                // 仅在首次由空注入为非空前记录 seq_before 基线；因 SendInput 合成按键不递增 user_keystroke_seq，
-                // 后续增量修正绝不覆盖该基线，避免吞掉注入窗口内的人工插打按键
                 let is_first_inject = coord.injected_text.is_empty();
                 let (del_count, add_text) =
                     compute_incremental_diff(&coord.injected_text, &display_text);
@@ -882,263 +1058,384 @@ impl DictationPipeline {
         }
     }
 
-    /// 结束本次录音、执行尾部转写与智能分流润色，随后零硬直立即归位待机。
-    /// `expected_hook_gen` 用于严格校验事件世代；`sync_hook` 仅在非钩子路径（免手按超时）置 true。
+    /// 结束本次录音并将音频立即移交后台并行识别线程，同时分配严格递增的 `commit_seq`；
+    /// 排空本段 PCM 后立刻释放录音槽位，使主人 0 ms 即可再次按键开启下一句而不丢弃上一句。
     fn stop_recording_internal(self: &Arc<Self>, expected_hook_gen: u64, sync_hook: bool) {
-        let session_opt = {
+        let stop_meta = {
             let mut st = self.state.lock();
-            if st.phase != PipelinePhase::Recording {
+            let Some(sess) = st.active.as_mut() else {
+                return;
+            };
+            if sess.stopping {
                 return;
             }
-            if expected_hook_gen != 0
-                && st.active.as_ref().map(|a| a.hook_gen) != Some(expected_hook_gen)
-            {
+            if expected_hook_gen != 0 && sess.hook_gen != expected_hook_gen {
                 return;
             }
-            st.phase = PipelinePhase::Processing;
-            st.active.as_ref().map(|a| {
-                (
-                    a.session_id,
-                    a.hook_gen,
-                    a.target_hwnd,
-                    a.profile.clone(),
-                    a.context.clone(),
-                    a.config_snapshot.clone(),
-                    a.cursor_samples,
-                    a.committed_raw_segments.clone(),
-                    Arc::clone(&a.inject_coord),
-                )
-            })
+            sess.stopping = true;
+            (
+                sess.session_id,
+                sess.hook_gen,
+                sess.config_snapshot.audio_feedback,
+                sess.config_snapshot.audio_feedback_volume,
+            )
         };
-
-        let Some((
-            session_id,
-            hook_gen,
-            target_hwnd,
-            profile,
-            context,
-            cfg,
-            cursor_samples,
-            mut committed_segments,
-            inject_coord,
-        )) = session_opt
-        else {
-            return;
-        };
+        let (session_id, hook_gen, audio_feedback, audio_feedback_volume) = stop_meta;
 
         if sync_hook {
             if let Some(hk) = self.hotkeys.lock().as_ref() {
                 hk.sync_recording_active_if_gen(hook_gen, false);
             }
         }
+        // 第一时间让浮条切入 Processing 态
         self.emit_overlay();
 
-        if cfg.audio_feedback {
-            play_soft_chime(false, cfg.audio_feedback_volume);
+        if audio_feedback {
+            play_soft_chime(false, audio_feedback_volume);
         }
 
+        // 先在 `stopping = true` 保护下排空本会话音频，确保不会与下一句开麦竞态
         let audio_samples = self.audio.stop_recording(session_id);
 
+        // 在同一把锁内原子取出活跃会话、登记后台待提交计数并分配单调提交序号，零空窗且无跳号
+        let handoff = {
+            let mut st = self.state.lock();
+            if st
+                .active
+                .as_ref()
+                .is_none_or(|a| a.session_id != session_id)
+            {
+                return;
+            }
+            let sess = st.active.take().unwrap();
+            let commit_seq = self.commit_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+            self.pending_commits.fetch_add(1, Ordering::AcqRel);
+            st.last_processing_context = Some((
+                sess.context.is_agent_context,
+                sess.context.process_name.clone(),
+            ));
+            (sess, commit_seq)
+        };
+        let (sess, commit_seq) = handoff;
+
         let p = Arc::clone(self);
-        thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name(format!("liuyu-fin-{}", session_id))
             .spawn(move || {
-                // 统一产出 (raw_text, final_text, mode, emotion, stt_ms, llm_ms, base_note)
-                let mut outcome: Option<(
-                    String,
-                    String,
-                    String,
-                    Option<String>,
-                    u64,
-                    u64,
-                    String,
-                )> = None;
-                let mut gemini_fallback_note: Option<String> = None;
+                let guard = CommitSlotGuard::new(Arc::clone(&p), commit_seq);
+                p.run_finalize_worker(sess, audio_samples, guard);
+            });
 
-                // 路径 A：Gemini 原生音频一步听写（自带情绪标签，日常情景润色融进同一次音频请求）
-                if cfg.stt_engine == "gemini" {
-                    match p.tokio_rt.block_on(p.gemini_stt.transcribe_audio(
-                        &audio_samples,
-                        &cfg,
-                        &profile,
-                        context.is_agent_context,
-                    )) {
-                        Ok(gem_res) => {
-                            if gem_res.final_text.trim().is_empty() {
-                                let mut st = p.state.lock();
-                                if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
-                                    st.phase = PipelinePhase::Idle;
-                                    st.active = None;
-                                }
-                                drop(st);
-                                p.emit_overlay();
-                                return;
-                            }
-                            let mode = if gem_res.one_shot_polished {
-                                "gemini_daily".to_string()
-                            } else {
-                                "gemini_agent".to_string()
-                            };
-                            let note = format!(
-                                "Gemini原生听写（{} · {}）",
-                                gem_res.model_used,
-                                gem_res.key_source.label()
-                            );
-                            outcome = Some((
-                                gem_res.raw_body,
-                                gem_res.final_text.trim().to_string(),
-                                mode,
-                                gem_res.emotion_tag,
-                                gem_res.elapsed_ms,
-                                0,
-                                note,
-                            ));
-                        }
-                        Err(gem_err) => {
-                            if cfg.gemini_fallback_to_local && p.stt.get_status().model_ready {
-                                let brief: String = gem_err.chars().take(60).collect();
-                                gemini_fallback_note =
-                                    Some(format!("Gemini异常（{}），已自动回退本地千问", brief));
-                            } else {
-                                let mut st = p.state.lock();
-                                if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
-                                    st.phase = PipelinePhase::Idle;
-                                    st.active = None;
-                                    let _ = p.ui_tx.send(UiEvent::Notice {
-                                        message: format!("Gemini听写失败：{}", gem_err),
-                                        is_error: true,
-                                    });
-                                }
-                                drop(st);
-                                p.emit_overlay();
-                                return;
-                            }
-                        }
+        if let Err(err) = spawn_res {
+            self.submit_and_drain_commit(
+                commit_seq,
+                ReadyCommit::Skip {
+                    notice_err: Some(format!("启动后台识别线程失败：{}", err)),
+                },
+            );
+        }
+    }
+
+    /// 后台识别、云端听音微校对与日常润色并行工作线程；完成后统一交由有序进框队列按 `commit_seq` 落盘进框
+    fn run_finalize_worker(
+        self: &Arc<Self>,
+        mut sess: ActiveSession,
+        audio_samples: Vec<f32>,
+        guard: CommitSlotGuard,
+    ) {
+        if self.shutting_down.load(Ordering::Acquire) || sess.inject_coord.lock().cancelled {
+            guard.submit(ReadyCommit::Skip { notice_err: None });
+            return;
+        }
+
+        let stt_started = Instant::now();
+        let tail_slice = if audio_samples.len() > sess.cursor_samples {
+            &audio_samples[sess.cursor_samples..]
+        } else {
+            &[]
+        };
+
+        let mut stt_error: Option<String> = None;
+        if tail_slice.len() >= (TARGET_SAMPLE_RATE as usize) / 5
+            && has_voice_activity(tail_slice, TARGET_SAMPLE_RATE as i32)
+        {
+            match self.stt.transcribe(tail_slice) {
+                Ok(res) => {
+                    let t = res.text.trim();
+                    if !t.is_empty() {
+                        sess.committed_raw_segments.push(t.to_string());
                     }
                 }
+                Err(e) => {
+                    stt_error = Some(e);
+                }
+            }
+        }
+        let stt_ms = stt_started.elapsed().as_millis() as u64;
+        let mut raw_text = join_segments_list(&sess.committed_raw_segments);
 
-                // 路径 B：本地千问 Qwen3-ASR 0.6B（或 Gemini 异常后的本地自动回退）
-                if outcome.is_none() {
-                    // 进入本地千问冷加载或回退前先核验是否已被 Esc 取消或正在关机，避免无效加载约 1 GB 本地模型
-                    if p.shutting_down.load(Ordering::Acquire) || inject_coord.lock().cancelled {
-                        return;
-                    }
-                    let used_local_fallback = gemini_fallback_note.is_some();
-                    let stt_started = Instant::now();
-                    let tail_slice = if audio_samples.len() > cursor_samples {
-                        &audio_samples[cursor_samples..]
+        // 若尾段转写偶发空结果但流式阶段已在框内打出有效草稿，用已注入草稿兜底入库
+        if raw_text.trim().is_empty() {
+            let fallback_draft = sess.inject_coord.lock().injected_text.trim().to_string();
+            if !fallback_draft.is_empty() {
+                raw_text = fallback_draft;
+            }
+        }
+
+        if raw_text.trim().is_empty() {
+            guard.submit(ReadyCommit::Skip {
+                notice_err: stt_error,
+            });
+            return;
+        }
+
+        if self.shutting_down.load(Ordering::Acquire) || sess.inject_coord.lock().cancelled {
+            guard.submit(ReadyCommit::Skip { notice_err: None });
+            return;
+        }
+
+        let cfg = sess.config_snapshot;
+        let context = sess.context;
+        let profile = sess.profile;
+
+        // 可选携原始 WAV 音频交由 Gemini 执行单次最小局部替换增强（听音微校对 + 语境单位 + 轻量双轨标注）
+        let allow_enhance_emotion = cfg.cloud_audio_emotion_tags
+            && (context.is_agent_context || cfg.cloud_audio_emotion_in_daily);
+        let has_any_enhance_feature = cfg.cloud_audio_proofread
+            || cfg.cloud_audio_semantic_units
+            || allow_enhance_emotion;
+        let can_try_audio_enhance = cfg.cloud_audio_enhance_enabled
+            && has_any_enhance_feature
+            && resolve_gemini_api_key(&cfg.gemini_stt_api_key).is_available();
+
+        let mut working_text = raw_text.clone();
+        let mut enhance_ms: u64 = 0;
+        let mut enhance_emotion: Option<String> = None;
+        let mut enhance_note: Option<String> = None;
+        let mut cloud_did_proofread = false;
+        let mut cloud_did_semantic_units = false;
+        let mut cloud_enhanced_ok = false;
+
+        if can_try_audio_enhance {
+            match self.tokio_rt.block_on(self.gemini_stt.enhance_with_audio(
+                &audio_samples,
+                &raw_text,
+                &cfg,
+                context.is_agent_context,
+            )) {
+                Ok(enh) => {
+                    working_text = enh.final_text;
+                    enhance_ms = enh.elapsed_ms;
+                    enhance_emotion = enh.emotion_summary;
+                    cloud_did_proofread = enh.used_proofread;
+                    cloud_did_semantic_units = enh.used_semantic_units;
+                    cloud_enhanced_ok = true;
+                    enhance_note = Some(if enh.applied_edits > 0 {
+                        format!(
+                            "听音增强已微调{}处（{} · {}）",
+                            enh.applied_edits,
+                            enh.model_used,
+                            enh.key_source.label()
+                        )
                     } else {
-                        &[]
-                    };
-
-                    let mut stt_error: Option<String> = None;
-                    if tail_slice.len() >= (TARGET_SAMPLE_RATE as usize) / 5
-                        && has_voice_activity(tail_slice, TARGET_SAMPLE_RATE as i32)
-                    {
-                        match p.stt.transcribe(tail_slice) {
-                            Ok(res) => {
-                                let t = res.text.trim();
-                                if !t.is_empty() {
-                                    committed_segments.push(t.to_string());
-                                }
-                            }
-                            Err(e) => {
-                                stt_error = Some(e);
-                            }
-                        }
-                        if used_local_fallback {
-                            // 仅在 Gemini 异常临时借用本地千问后立即按世代安全异步卸载，归还约 1 GB 常驻内存
-                            let _ = p.ui_tx.send(UiEvent::SttStatusChanged(p.stt.get_status()));
-                            if p.config.get().stt_engine == "gemini" {
-                                p.spawn_unload_stt();
-                            }
-                        }
-                    }
-                    let stt_ms = stt_started.elapsed().as_millis() as u64;
-                    let mut raw_text = join_segments_list(&committed_segments);
-
-                    // 若尾段转写偶发空结果但流式阶段已在框内打出有效草稿，用已注入草稿兜底入库，不留无记录孤稿
-                    if raw_text.trim().is_empty() {
-                        let fallback_draft = inject_coord.lock().injected_text.trim().to_string();
-                        if !fallback_draft.is_empty() {
-                            raw_text = fallback_draft;
-                        }
-                    }
-
-                    if raw_text.trim().is_empty() {
-                        let mut st = p.state.lock();
-                        if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
-                            st.phase = PipelinePhase::Idle;
-                            st.active = None;
-                            if let Some(err) = stt_error {
-                                let _ = p.ui_tx.send(UiEvent::Notice {
-                                    message: err,
-                                    is_error: true,
-                                });
-                            }
-                        }
-                        drop(st);
-                        p.emit_overlay();
-                        return;
-                    }
-
-                    if p.shutting_down.load(Ordering::Acquire) || inject_coord.lock().cancelled {
-                        return;
-                    }
-
-                    // 智能分流：AI 环境 100% 完整保留原话（仍遵循本地数字规范开关）；日常应用走外接或本地大模型润色
-                    let polish = p.tokio_rt.block_on(p.llm.process_text(
-                        &raw_text,
-                        &cfg,
-                        &profile,
-                        context.is_agent_context,
-                    ));
-                    let merged_note = match gemini_fallback_note {
-                        Some(fb) => fb,
-                        None => polish.note,
-                    };
-                    outcome = Some((
-                        raw_text,
-                        polish.final_text.trim().to_string(),
-                        polish.mode,
-                        None,
-                        stt_ms,
-                        polish.elapsed_ms,
-                        merged_note,
-                    ));
+                        format!(
+                            "听音增强已复核（{} · {}）",
+                            enh.model_used,
+                            enh.key_source.label()
+                        )
+                    });
                 }
+                Err(e) => {
+                    let brief: String = e.chars().take(48).collect();
+                    enhance_note = Some(format!("听音增强回退本地原稿（{}）", brief));
+                }
+            }
+        }
 
-                if p.shutting_down.load(Ordering::Acquire) {
+        if self.shutting_down.load(Ordering::Acquire) || sess.inject_coord.lock().cancelled {
+            guard.submit(ReadyCommit::Skip { notice_err: None });
+            return;
+        }
+
+        // 若处于非原话保留路径的“轻度纠错”模式且云端听音微校对已基于音频完成，直接省去冗余二次纯文本纠错
+        let skip_redundant_light_fix = cloud_enhanced_ok
+            && cloud_did_proofread
+            && !(context.is_agent_context && cfg.preserve_raw_in_agent)
+            && cfg.output_mode == "light_fix";
+
+        let (final_text, mode, llm_ms, base_note) = if skip_redundant_light_fix {
+            let effective_hw = cfg.effective_qwen_hotwords();
+            let mut final_out = map_text_outside_voice_tags(&working_text, |seg| {
+                apply_offline_lexicon(seg, &effective_hw, &cfg.word_replacements)
+            });
+            if cfg.enable_local_number_norm {
+                let convert_cn_units = !cloud_did_semantic_units;
+                final_out = map_text_outside_voice_tags(&final_out, |seg| {
+                    normalize_chinese_numbers_ex(seg, convert_cn_units)
+                });
+            }
+            (
+                final_out.trim().to_string(),
+                "audio_enhance".to_string(),
+                enhance_ms,
+                enhance_note.unwrap_or_else(|| "听音微校对完成".into()),
+            )
+        } else {
+            let polish = self.tokio_rt.block_on(self.llm.process_text_with_options(
+                &working_text,
+                &cfg,
+                &profile,
+                context.is_agent_context,
+                cloud_did_proofread,
+                cloud_did_semantic_units,
+            ));
+            let merged_mode = if cloud_enhanced_ok
+                && matches!(polish.mode.as_str(), "agent_raw" | "verbatim" | "short_raw")
+            {
+                "audio_enhance".to_string()
+            } else {
+                polish.mode
+            };
+            let merged_note = match enhance_note {
+                Some(en) if merged_mode == "audio_enhance" => en,
+                Some(en) if !polish.used_llm => en,
+                Some(en) => format!("{}；{}", en, polish.note),
+                None => polish.note,
+            };
+            (
+                polish.final_text.trim().to_string(),
+                merged_mode,
+                enhance_ms.saturating_add(polish.elapsed_ms),
+                merged_note,
+            )
+        };
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            guard.submit(ReadyCommit::Skip { notice_err: None });
+            return;
+        }
+
+        guard.submit(ReadyCommit::Deliver(Box::new(ReadyCommitPayload {
+            session_id: sess.session_id,
+            target_hwnd: sess.target_hwnd,
+            cfg,
+            context,
+            inject_coord: sess.inject_coord,
+            raw_text,
+            final_text,
+            mode,
+            emotion: enhance_emotion,
+            stt_ms,
+            llm_ms,
+            base_note,
+        })));
+    }
+
+    /// 投递一条已完成的后台整理成果，并按严格递增的 `commit_seq` 顺序排空全部连续就绪项
+    fn submit_and_drain_commit(&self, commit_seq: u64, item: ReadyCommit) {
+        let claimed = self
+            .commit_queue
+            .lock()
+            .insert_and_try_claim_drain(commit_seq, item);
+        if !claimed {
+            return;
+        }
+
+        let mut release_guard = DrainReleaseGuard {
+            queue: &self.commit_queue,
+            active: true,
+        };
+        loop {
+            let next_opt = self.commit_queue.lock().pop_next_or_release();
+            let Some(next_item) = next_opt else {
+                release_guard.disarm();
+                break;
+            };
+            self.execute_ready_commit(next_item);
+        }
+    }
+
+    /// 顺序执行单条已排队的进框、跨窗口安全护栏与历史入库（全程不持有 `commit_queue` 锁）
+    fn execute_ready_commit(&self, item: ReadyCommit) {
+        let mut pending_guard = PendingCommitGuard::new(self);
+        match item {
+            ReadyCommit::Skip { notice_err } => {
+                pending_guard.disarm();
+                self.decrement_pending_commit();
+                self.emit_overlay();
+                if let Some(err) = notice_err {
+                    if !self.shutting_down.load(Ordering::Acquire) {
+                        let _ = self.ui_tx.send(UiEvent::Notice {
+                            message: err,
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+            ReadyCommit::Deliver(payload) => {
+                let ReadyCommitPayload {
+                    session_id,
+                    target_hwnd,
+                    cfg,
+                    context,
+                    inject_coord,
+                    raw_text,
+                    final_text,
+                    mode,
+                    emotion,
+                    stt_ms,
+                    llm_ms,
+                    base_note,
+                } = *payload;
+
+                if self.shutting_down.load(Ordering::Acquire) {
+                    pending_guard.disarm();
+                    self.decrement_pending_commit();
                     return;
                 }
 
-                let Some((raw_text, final_text, mode, emotion, stt_ms, llm_ms, base_note)) = outcome
-                else {
-                    return;
-                };
                 let mut saved_to_clipboard_only = false;
                 let mut kept_in_clipboard_fallback = false;
+                let mut switched_window_clipboard = false;
+                let mut streaming_superseded_clipboard = false;
 
-                // 使用全局单调 session_counter 判定本会话是否已被任何更新会话取代：
-                // 无论新会话正处于 Recording、Processing 还是已回到 Idle，只要已被取代就严禁向输入框退格或打字，
-                // 彻底杜绝慢返回的旧会话退格误删新会话刚打出的文字或乱序污染输入框
-                let superseded = p.session_counter.load(Ordering::Acquire) != session_id;
                 {
                     let mut coord = inject_coord.lock();
                     if coord.cancelled {
+                        drop(coord);
+                        pending_guard.disarm();
+                        self.decrement_pending_commit();
+                        self.emit_overlay();
                         return;
                     }
-                    let cur_seq = p.current_user_keystroke_seq();
+                    let cur_seq = self.current_user_keystroke_seq();
                     if !coord.injected_text.is_empty() && cur_seq > coord.last_injected_keyseq {
                         coord.user_edited_manually = true;
                     }
 
-                    if !final_text.is_empty() && !coord.user_edited_manually && !superseded {
-                        if cfg.delivery_mode == "streaming" && !coord.injected_text.is_empty() {
+                    // 跨窗口防误注入护栏：若主人已明确切换到其他顶层窗口，绝不往错窗口强行打字，改为安全留存剪贴板
+                    let cur_fg = get_foreground_window_hwnd();
+                    let window_switched = cur_fg != 0 && target_hwnd != 0 && cur_fg != target_hwnd;
+                    // 流式旧模式下只要后续已开启新会话，均改为安全存剪贴板，彻底防止前句延迟进框插进后句流式草稿末尾
+                    let streaming_superseded = cfg.delivery_mode == "streaming"
+                        && self.session_counter.load(Ordering::Acquire) != session_id;
+
+                    if !final_text.is_empty() && !coord.user_edited_manually {
+                        if window_switched {
+                            if self.injector.save_to_clipboard_only(&final_text) {
+                                switched_window_clipboard = true;
+                            }
+                        } else if streaming_superseded {
+                            if self.injector.save_to_clipboard_only(&final_text) {
+                                streaming_superseded_clipboard = true;
+                            }
+                        } else if cfg.delivery_mode == "streaming"
+                            && !coord.injected_text.is_empty()
+                        {
                             if coord.injected_text != final_text {
                                 let (del_count, add_text) =
                                     compute_incremental_diff(&coord.injected_text, &final_text);
-                                if p.injector.apply_incremental_diff(
+                                if self.injector.apply_incremental_diff(
                                     del_count,
                                     &add_text,
                                     target_hwnd,
@@ -1148,23 +1445,23 @@ impl DictationPipeline {
                                     coord.injected_text = final_text.clone();
                                     if cfg.save_to_clipboard_on_no_input
                                         && coord.streaming_unknown_target
-                                        && p.injector.save_to_clipboard_only(&final_text)
+                                        && self.injector.save_to_clipboard_only(&final_text)
                                     {
                                         kept_in_clipboard_fallback = true;
                                     }
                                 } else if cfg.save_to_clipboard_on_no_input
-                                    && p.injector.save_to_clipboard_only(&final_text)
+                                    && self.injector.save_to_clipboard_only(&final_text)
                                 {
                                     saved_to_clipboard_only = true;
                                 }
                             } else if cfg.save_to_clipboard_on_no_input
                                 && coord.streaming_unknown_target
-                                && p.injector.save_to_clipboard_only(&final_text)
+                                && self.injector.save_to_clipboard_only(&final_text)
                             {
                                 kept_in_clipboard_fallback = true;
                             }
                         } else {
-                            match p.injector.inject_smart(
+                            match self.injector.inject_smart(
                                 &final_text,
                                 &cfg.input_method,
                                 cfg.restore_clipboard,
@@ -1187,7 +1484,11 @@ impl DictationPipeline {
                     }
                 }
 
-                let record_note = if saved_to_clipboard_only {
+                let record_note = if switched_window_clipboard {
+                    "已切换窗口，结果已安全留存剪贴板（按Ctrl + V粘贴）".to_string()
+                } else if streaming_superseded_clipboard {
+                    "已开始新一轮流式听写，上一句已安全留存剪贴板（按Ctrl + V粘贴）".to_string()
+                } else if saved_to_clipboard_only {
                     "未检测到输入框，已留存剪贴板（按Ctrl + V粘贴）".to_string()
                 } else if kept_in_clipboard_fallback {
                     "已尝试输入并同步留存剪贴板兜底".to_string()
@@ -1195,7 +1496,7 @@ impl DictationPipeline {
                     base_note
                 };
                 let rec = DictationRecord {
-                    id: p.record_counter.fetch_add(1, Ordering::AcqRel) + 1,
+                    id: self.record_counter.fetch_add(1, Ordering::AcqRel) + 1,
                     timestamp: Local::now().format("%H:%M:%S").to_string(),
                     raw_text: raw_text.clone(),
                     final_text: final_text.clone(),
@@ -1207,52 +1508,65 @@ impl DictationPipeline {
                     note: record_note,
                 };
 
-                // 零硬直：仅当未被更新会话取代时更新最新重贴缓存并归位 Idle；已被取代的慢会话只入库并轻提示
                 {
-                    let mut st = p.state.lock();
-                    if !superseded {
-                        st.last_final_text = final_text;
-                        st.last_raw_text = raw_text;
-                    }
+                    let mut st = self.state.lock();
+                    st.last_final_text = final_text;
+                    st.last_raw_text = raw_text;
                     st.records.push_front(rec.clone());
                     while st.records.len() > MAX_RECORDS {
                         st.records.pop_back();
                     }
-                    if st.active.as_ref().map(|a| a.session_id) == Some(session_id) {
-                        st.phase = PipelinePhase::Idle;
-                        st.active = None;
+                    pending_guard.disarm();
+                    let prev_pending = self.pending_commits.fetch_sub(1, Ordering::AcqRel);
+                    if prev_pending <= 1 {
+                        st.last_processing_context = None;
                     }
                 }
-                p.emit_overlay();
-                let _ = p.ui_tx.send(UiEvent::RecordAdded(rec));
-                if superseded {
-                    let _ = p.ui_tx.send(UiEvent::Notice {
-                        message: "上一句整理完成，已保存在最近听写记录中".into(),
+                self.emit_overlay();
+                let _ = self.ui_tx.send(UiEvent::RecordAdded(rec));
+                if switched_window_clipboard {
+                    let _ = self.ui_tx.send(UiEvent::Notice {
+                        message: "检测到已切换窗口，上一句已安全保存到剪贴板，按Ctrl + V即可粘贴"
+                            .into(),
+                        is_error: false,
+                    });
+                } else if streaming_superseded_clipboard {
+                    let _ = self.ui_tx.send(UiEvent::Notice {
+                        message: "已开始新一轮流式听写，上一句已安全保存到剪贴板，按Ctrl + V即可粘贴"
+                            .into(),
                         is_error: false,
                     });
                 } else if saved_to_clipboard_only {
-                    let _ = p.ui_tx.send(UiEvent::Notice {
+                    let _ = self.ui_tx.send(UiEvent::Notice {
                         message: "未检测到输入框，已保存到剪贴板，按Ctrl + V即可粘贴".into(),
                         is_error: false,
                     });
                 }
-            })
-            .ok();
+            }
+        }
     }
 
-    /// 按 Esc 立即取消本次录音，并与流式打字共用会话协调锁，彻底清理已打出的半句草稿
+    fn decrement_pending_commit(&self) {
+        let mut st = self.state.lock();
+        let prev = self.pending_commits.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            st.last_processing_context = None;
+        }
+    }
+
+    /// 按 Esc 立即取消当前正在录制的会话（绝不中断已在后台有序排队的上一句识别成果）
     fn cancel_recording_internal(&self, expected_hook_gen: u64, sync_hook: bool) {
         let cancel_info = {
             let mut st = self.state.lock();
-            if st.phase == PipelinePhase::Idle {
+            let Some(sess) = st.active.as_ref() else {
+                return;
+            };
+            if sess.stopping {
                 return;
             }
-            if expected_hook_gen != 0
-                && st.active.as_ref().map(|a| a.hook_gen) != Some(expected_hook_gen)
-            {
+            if expected_hook_gen != 0 && sess.hook_gen != expected_hook_gen {
                 return;
             }
-            st.phase = PipelinePhase::Idle;
             st.active.take().map(|a| {
                 (
                     a.session_id,
@@ -1287,8 +1601,6 @@ impl DictationPipeline {
                     .apply_incremental_diff(del_count, "", hwnd, restore, delay);
                 coord.injected_text.clear();
             }
-        } else {
-            self.emit_overlay();
         }
     }
 
@@ -1324,5 +1636,41 @@ impl DictationPipeline {
             hk.shutdown();
         }
         self.audio.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_commit_queue_drains_strictly_in_order_and_recovers_on_skip() {
+        let mut q: CommitQueueState<&'static str> = CommitQueueState::new();
+        let mut drained: Vec<&'static str> = Vec::new();
+
+        // 1. 较短的第 2 句与第 3 句先于第 1 句完成：暂存在队内等待，不抢跑进框
+        assert!(!q.insert_and_try_claim_drain(2, "第二句"));
+        assert!(!q.insert_and_try_claim_drain(3, "第三句"));
+        assert!(!q.draining);
+
+        // 2. 第 1 句完成后一次性按 1 -> 2 -> 3 严格顺次排空
+        assert!(q.insert_and_try_claim_drain(1, "第一句"));
+        while let Some(item) = q.pop_next_or_release() {
+            drained.push(item);
+        }
+        assert_eq!(drained, vec!["第一句", "第二句", "第三句"]);
+        assert!(!q.draining);
+        assert_eq!(q.next_seq, 4);
+
+        // 3. 第 5 句先就绪，第 4 句空录音/异常以 Skip 占位交还后立即解锁第 5 句，绝不卡死
+        assert!(!q.insert_and_try_claim_drain(5, "第五句"));
+        assert!(q.insert_and_try_claim_drain(4, "SKIP"));
+        drained.clear();
+        while let Some(item) = q.pop_next_or_release() {
+            drained.push(item);
+        }
+        assert_eq!(drained, vec!["SKIP", "第五句"]);
+        assert!(!q.draining);
+        assert_eq!(q.next_seq, 6);
     }
 }
