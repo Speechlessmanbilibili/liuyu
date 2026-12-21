@@ -1198,11 +1198,15 @@ impl DictationPipeline {
         let context = sess.context;
         let profile = sess.profile;
 
-        // 可选携原始 WAV 音频交由 Gemini 执行单次最小局部替换增强（听音微校对 + 语境单位 + 轻量双轨标注）
+        // 可选携原始 WAV 音频交由 Gemini 执行单次最小局部替换增强（听音微校对 + 语境单位 + 非终端 AI 环境语义 LaTeX + 轻量双轨标注）
         let allow_enhance_emotion = cfg.cloud_audio_emotion_tags
             && (context.is_agent_context || cfg.cloud_audio_emotion_in_daily);
+        let allow_enhance_latex = cfg.cloud_audio_semantic_latex
+            && context.is_agent_context
+            && !context.is_terminal_app;
         let has_any_enhance_feature = cfg.cloud_audio_proofread
             || cfg.cloud_audio_semantic_units
+            || allow_enhance_latex
             || allow_enhance_emotion;
         let can_try_audio_enhance = cfg.cloud_audio_enhance_enabled
             && has_any_enhance_feature
@@ -1222,6 +1226,7 @@ impl DictationPipeline {
                 &raw_text,
                 &cfg,
                 context.is_agent_context,
+                context.is_terminal_app,
             )) {
                 Ok(enh) => {
                     working_text = enh.final_text;

@@ -22,8 +22,9 @@ use crate::config::{
 use crate::gemini_stt::{sanitize_and_normalize_voice_annotations, strip_all_voice_tags_clean};
 use crate::sherpa::{get_models_root_dir, has_qwen3_files, QWEN3_ASR_ARCHIVE_URL};
 use crate::text_norm::{
-    apply_offline_lexicon, count_text_units, is_valid_bracket_voice_label,
-    map_text_outside_voice_tags, normalize_chinese_numbers_ex,
+    apply_offline_lexicon, contains_inline_latex, count_text_units, find_balanced_angle_close,
+    find_inline_latex_end, is_valid_bracket_voice_label, map_text_outside_voice_tags,
+    normalize_chinese_numbers_ex,
 };
 
 #[derive(Clone, Debug)]
@@ -111,13 +112,20 @@ const DE_PARTICLE_SYSTEM_PROMPT: &str = "\
 2. 严禁修改任何实词与固定词汇中的字（例如：地方、地球、地图、地址、本地、场地、觉得、记得、值得、获得、显得、懂得、使得、目的、的确、有的、总得、懒得、免得、得失、得意）。
 3. 只能输出一个合法 JSON 对象，格式严格为 {\"fixes\":{\"编号\":\"正确单字\"}}；仅包含确实用错且必须改正的编号，替换值只能是 \"的\"、\"地\" 或 \"得\"；若全部正确或拿不准，直接输出 {\"fixes\":{}}。不要输出任何解释或多余内容。";
 
-/// 对原文中每一个“的、地、得”按出现顺序生成 ⟨idx:ch⟩ 编号标注文本及精确字节偏移表（自动跳过 `【动作】` 与 `【语调】` 标签内部）
+/// 对原文中每一个“的、地、得”按出现顺序生成 ⟨idx:ch⟩ 编号标注文本及精确字节偏移表（自动跳过 `【动作】`、`【语调】` 标签与行内 LaTeX `$...$` 内部）
 pub fn build_de_particle_annotation(text: &str) -> (String, Vec<(usize, char)>) {
     let mut slots = Vec::new();
     let mut annotated = String::with_capacity(text.len() + 32);
     let mut pos = 0;
     while pos < text.len() {
         let rest = &text[pos..];
+        if rest.starts_with('$') {
+            if let Some(latex_end) = find_inline_latex_end(text, pos) {
+                annotated.push_str(&text[pos..latex_end]);
+                pos = latex_end;
+                continue;
+            }
+        }
         if let Some(after_open) = rest.strip_prefix('【') {
             if let Some(rel_close) = after_open.find('】') {
                 let label = &after_open[..rel_close];
@@ -317,6 +325,21 @@ pub fn split_text_chunks(text: &str, max_units: usize) -> Vec<String> {
 
     while pos < text.len() {
         let rest = &text[pos..];
+        if rest.starts_with('$') {
+            if let Some(latex_end) = find_inline_latex_end(text, pos) {
+                let span = &text[pos..latex_end];
+                if !cur.is_empty()
+                    && count_text_units(&cur) + count_text_units(span) > limit * 3 / 2
+                {
+                    chunks.push(std::mem::take(&mut cur));
+                    char_count = 0;
+                }
+                cur.push_str(span);
+                char_count += span.chars().count();
+                pos = latex_end;
+                continue;
+            }
+        }
         if let Some(after_open) = rest.strip_prefix('【') {
             if let Some(rel_close) = after_open.find('】') {
                 let label = &after_open[..rel_close];
@@ -324,11 +347,9 @@ pub fn split_text_chunks(text: &str, max_units: usize) -> Vec<String> {
                     let bracket_len = '【'.len_utf8() + rel_close + '】'.len_utf8();
                     let after_bracket = &rest[bracket_len..];
                     if let Some(after_lt) = after_bracket.strip_prefix('<') {
-                        if let Some(rel_gt) = after_lt.find('>') {
+                        if let Some((rel_gt, saw_nested)) = find_balanced_angle_close(after_lt) {
                             let inner = &after_lt[..rel_gt];
-                            if !inner.contains('<')
-                                && !inner.contains('\n')
-                                && !inner.contains('\r')
+                            if !saw_nested
                                 && count_text_units(inner) <= limit * 3 / 2
                             {
                                 let span_len = bracket_len + 1 + rel_gt + 1;
@@ -389,6 +410,7 @@ fn build_system_prompt(
     cfg: &LiuyuConfig,
     profile: &ProfileConfig,
     preserve_voice_tags: bool,
+    preserve_inline_latex: bool,
 ) -> String {
     let mut prompt = if cfg.output_mode == "light_fix" {
         LIGHT_FIX_PROMPT.to_string()
@@ -418,6 +440,10 @@ fn build_system_prompt(
 
     if preserve_voice_tags {
         prompt.push_str("\n\n若原文中包含【动作】独立发声标注或【语调】<……>轻量化语调包裹，请完整保留这些标记及其尖括号闭合边界，不要删改或改写方括号内的标签名。");
+    }
+
+    if preserve_inline_latex {
+        prompt.push_str("\n\n若原文中包含用单个美元符号包裹的行内 LaTeX 数学公式（如 $...$），请原样完整保留公式语法与美元定界符，切勿删去 $ 或改回中文。");
     }
 
     prompt
@@ -565,9 +591,12 @@ impl LlmPolisher {
             };
         }
 
-        // 仅当输入文本中确实存在云端新增的轻量化双轨标注时才开启保标签指令与重排，避免对无标签日常正文误改“【说明】”等业务方括号
+        // 仅当输入文本中确实存在云端新增的轻量化双轨标注时才开启保标签指令与重排，避免对无标签日常正文误改“【说明】”等业务方括号；
+        // 若原文已含单行行内 LaTeX（`$...$`），同步追加保公式指令防止二级润色误删美元定界符
         let preserve_voice_tags = plain_for_count != prepared;
-        let system_prompt = build_system_prompt(cfg, profile, preserve_voice_tags);
+        let preserve_inline_latex = contains_inline_latex(&prepared);
+        let system_prompt =
+            build_system_prompt(cfg, profile, preserve_voice_tags, preserve_inline_latex);
         let chunks = split_text_chunks(&prepared, cfg.chunk_units_limit);
 
         // 4. 尝试首选云端或本地大模型
@@ -1268,7 +1297,7 @@ impl LlmPolisher {
 
         let sample = "嗯那个就是我今天下午大概三点半想先把这个接口文档整理完然后发到群里";
         let profile = test_cfg.get_profile(&test_cfg.default_profile_id);
-        let sys = build_system_prompt(&test_cfg, &profile, false);
+        let sys = build_system_prompt(&test_cfg, &profile, false, false);
 
         match self.call_configured_provider(sample, &sys, &test_cfg).await {
             Ok(raw_out) => match check_output_guard(sample, &raw_out) {
@@ -1549,14 +1578,15 @@ mod tests {
         // 验证系统提示词不会重复拼接反驯化规则且不污染 light_fix 模式
         let mut cfg = LiuyuConfig::default();
         let prof = cfg.get_profile("general");
-        let p_polish = build_system_prompt(&cfg, &prof, false);
+        let p_polish = build_system_prompt(&cfg, &prof, false, false);
         assert_eq!(p_polish.matches("核心整理纪律").count(), 1);
         cfg.output_mode = "light_fix".into();
-        let p_light = build_system_prompt(&cfg, &prof, false);
+        let p_light = build_system_prompt(&cfg, &prof, false, false);
         assert!(!p_light.contains("核心整理纪律"));
-        let p_tagged = build_system_prompt(&cfg, &prof, true);
+        let p_tagged = build_system_prompt(&cfg, &prof, true, true);
         assert!(p_tagged.contains("【动作】"));
         assert!(p_tagged.contains("【语调】<……>"));
+        assert!(p_tagged.contains("行内 LaTeX 数学公式"));
         // 验证“的、地、得”编号器自动跳过【动作】与【语调】方括号标签内部（如“明显得意”“轻快的笑”）
         let (ann_tagged, slots_tagged) =
             build_de_particle_annotation("【明显得意】<他跑的很快，【轻快的笑】>");
@@ -1565,6 +1595,11 @@ mod tests {
             ann_tagged,
             "【明显得意】<他跑⟨0:的⟩很快，【轻快的笑】>"
         );
+        // 验证“的、地、得”编号器同样跳过行内 LaTeX `$...$` 内部（如 `\text{总的}`）
+        let (ann_latex, slots_latex) =
+            build_de_particle_annotation("计算 $\\text{总的} = 0$ 的结果");
+        assert_eq!(slots_latex.len(), 1);
+        assert_eq!(ann_latex, "计算 $\\text{总的} = 0$ ⟨0:的⟩结果");
         // 验证剥离模型回吐的 <TRANSCRIPT> 标签
         assert_eq!(
             strip_model_artifacts("<TRANSCRIPT>\n明天九点开会。\n</TRANSCRIPT>"),

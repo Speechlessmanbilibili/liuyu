@@ -23,6 +23,36 @@ const BROWSER_PROCESSES: &[&str] = &[
     "zen.exe",
 ];
 
+/// 已知命令行终端进程单源白名单：
+/// 1. 供场景路由器识别纯终端（默认排除语义 LaTeX，避免在 Shell 中误输出美元符号）；
+/// 2. 供文本注入器复用，确保 GPU 自绘终端即便 UIA 焦点上报为 Pane/Window 仍视为典型可输入目标。
+const TERMINAL_PROCESSES: &[&str] = &[
+    "windowsterminal.exe",
+    "wt.exe",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "wezterm-gui.exe",
+    "wezterm.exe",
+    "alacritty.exe",
+    "mintty.exe",
+    "hyper.exe",
+    "tabby.exe",
+    "kitty.exe",
+    "rio.exe",
+    "warp.exe",
+    "conemu.exe",
+    "conemu64.exe",
+    "cmder.exe",
+    "windterm.exe",
+    "waveterm.exe",
+    "putty.exe",
+    "xshell.exe",
+    "mobaxterm.exe",
+    "ghostty.exe",
+];
+
 const TITLE_SITE_HINTS: &[(&str, &str)] = &[
     ("github", "github.com"),
     ("gitlab", "gitlab.com"),
@@ -41,11 +71,18 @@ pub struct ForegroundContext {
     pub profile_name: String,
     pub route_reason: String,
     pub is_agent_context: bool,
+    pub is_terminal_app: bool,
     pub agent_match_reason: String,
 }
 
 fn is_browser_proc(proc_low: &str) -> bool {
     BROWSER_PROCESSES.iter().any(|&b| b == proc_low)
+}
+
+/// 判断进程名是否属于纯命令行终端（忽略大小写与首尾空白）
+pub fn is_terminal_proc(proc_name: &str) -> bool {
+    let low = proc_name.trim().to_ascii_lowercase();
+    !low.is_empty() && TERMINAL_PROCESSES.iter().any(|&t| t == low)
 }
 
 /// 纯 ASCII 关键词按词边界精确匹配，避免“poe”误命中“poetry/poem”或“manus”误命中“manuscript”
@@ -209,6 +246,7 @@ pub fn resolve_context_profile(config: &LiuyuConfig) -> (isize, ProfileConfig, F
     }
 
     let (is_agent, agent_reason) = detect_agent_context(&proc_name, &title, config);
+    let is_terminal = is_terminal_proc(&proc_name);
     let profile = config.get_profile(&chosen_id);
     let title_short: String = title.chars().take(80).collect();
 
@@ -221,6 +259,7 @@ pub fn resolve_context_profile(config: &LiuyuConfig) -> (isize, ProfileConfig, F
         profile_name: profile.name.clone(),
         route_reason: reason,
         is_agent_context: is_agent,
+        is_terminal_app: is_terminal,
         agent_match_reason: agent_reason,
     };
     (hwnd, profile, ctx)
@@ -242,5 +281,25 @@ mod tests {
         assert!(!detect_agent_context("msedge.exe", "Academic Manuscript Draft", &cfg).0);
         assert!(!detect_agent_context("weixin.exe", "Claude 讨论群", &cfg).0);
         assert!(!detect_agent_context("winword.exe", "Antigravity 方案.docx", &cfg).0);
+    }
+
+    #[test]
+    fn test_terminal_process_exclusion_for_latex() {
+        assert!(is_terminal_proc("pwsh.exe"));
+        assert!(is_terminal_proc("WindowsTerminal.exe"));
+        assert!(is_terminal_proc("wt.exe"));
+        assert!(is_terminal_proc("CMD.EXE"));
+        assert!(is_terminal_proc("wezterm-gui.exe"));
+        assert!(is_terminal_proc("alacritty.exe"));
+        assert!(is_terminal_proc("tabby.exe"));
+        assert!(is_terminal_proc("warp.exe"));
+        assert!(is_terminal_proc("ghostty.exe"));
+        assert!(is_terminal_proc("ConEmu64.exe"));
+
+        assert!(!is_terminal_proc("antigravity.exe"));
+        assert!(!is_terminal_proc("cursor.exe"));
+        assert!(!is_terminal_proc("code.exe"));
+        assert!(!is_terminal_proc("chrome.exe"));
+        assert!(!is_terminal_proc(""));
     }
 }

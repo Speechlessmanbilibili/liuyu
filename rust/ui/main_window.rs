@@ -1309,6 +1309,7 @@ impl MainWindowView {
         let (dot_col, stt_title, stt_sub): (u32, String, String) = if self.stt_status.loaded {
             let has_enh_feature = self.config.cloud_audio_proofread
                 || self.config.cloud_audio_semantic_units
+                || self.config.cloud_audio_semantic_latex
                 || self.config.cloud_audio_emotion_tags;
             let enhance_ready = self.config.cloud_audio_enhance_enabled
                 && has_enh_feature
@@ -1525,11 +1526,12 @@ impl MainWindowView {
         let gemini_key_ready = resolve_gemini_api_key(&self.config.gemini_stt_api_key).is_available();
         let has_enh_feature = self.config.cloud_audio_proofread
             || self.config.cloud_audio_semantic_units
+            || self.config.cloud_audio_semantic_latex
             || self.config.cloud_audio_emotion_tags;
         let hero_sub = if self.config.preserve_raw_in_agent {
             if self.config.cloud_audio_enhance_enabled && has_enh_feature && gemini_key_ready {
                 format!(
-                    "本地千问0.6B出稿 · 云端听音微校对、语境单位与轻量双轨标注（支持连续并发说话）{}",
+                    "本地千问0.6B出稿 · 云端听音微校对、语境单位、语义LaTeX与轻量双轨标注（支持连续并发说话）{}",
                     clip_hint
                 )
             } else {
@@ -2799,7 +2801,7 @@ impl MainWindowView {
                         Some(if turning_off {
                             "已关闭云端听音增强，当前纯本地离线出稿"
                         } else {
-                            "已开启云端听音增强（听音微校对、语境单位与轻量标注）"
+                            "已开启云端听音增强（听音微校对、语境单位、语义LaTeX与轻量标注）"
                         }),
                         cx,
                     );
@@ -2859,6 +2861,22 @@ impl MainWindowView {
                         cx.listener(|this, _, _, cx| {
                             this.mutate_config(
                                 |c| c.cloud_audio_semantic_units = !c.cloud_audio_semantic_units,
+                                None,
+                                cx,
+                            );
+                        }),
+                    ),
+                ))
+                .child(hairline())
+                .child(setting_row(
+                    "AI环境语义LaTeX公式",
+                    "仅在非终端的AI对话与编辑器中按语义将口述数学、分式与符号转为单行行内LaTeX（$...$），日常口语保持自然中文，自动排除命令行终端",
+                    apple_switch(
+                        "sw-enh-latex",
+                        self.config.cloud_audio_semantic_latex,
+                        cx.listener(|this, _, _, cx| {
+                            this.mutate_config(
+                                |c| c.cloud_audio_semantic_latex = !c.cloud_audio_semantic_latex,
                                 None,
                                 cx,
                             );

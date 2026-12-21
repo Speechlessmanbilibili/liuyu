@@ -10,7 +10,7 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.5.0"
+  !define APP_VERSION "0.6.0"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\dist\Liuyu-Setup-${APP_VERSION}-x64.exe"

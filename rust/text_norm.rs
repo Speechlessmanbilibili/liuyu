@@ -499,11 +499,177 @@ pub fn is_valid_bracket_voice_label(raw_label: &str) -> bool {
     has_cjk
 }
 
+/// LaTeX 合法文本模式命令前缀（供行内公式保护区与 Unicode 数学符规整共享单源，避免逻辑漂移）
+pub const LATEX_TEXT_CMDS: &[&str] = &[
+    "\\text{",
+    "\\textrm{",
+    "\\textsf{",
+    "\\texttt{",
+    "\\mathrm{",
+    "\\operatorname{",
+    "\\mathbf{",
+    "\\textbf{",
+    "\\textit{",
+    "\\mbox{",
+];
+
+/// 判断字节偏移 `pos` 是否被奇数个紧邻前导反斜杠转义
+pub fn is_escaped_byte(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut i = pos;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// 校验行内 `$...$` 内容是否符合单行数学公式特征（拦掉全部控制字符与跨中文句子的双美元价格误判，
+/// 同时允许 `\text{...}` 等合法文本命令内的简短汉字并严格要求其花括号成对闭合）
+fn is_valid_inline_latex_inner(inner: &str) -> bool {
+    if inner.is_empty()
+        || inner.contains('【')
+        || inner.contains('】')
+        || inner.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut text_brace_depth = 0usize;
+    while i < bytes.len() {
+        if text_brace_depth == 0 && bytes[i] == b'\\' && !is_escaped_byte(bytes, i) {
+            let rest = &inner[i..];
+            if let Some(cmd) = LATEX_TEXT_CMDS.iter().find(|&&c| rest.starts_with(c)) {
+                text_brace_depth = 1;
+                i += cmd.len();
+                continue;
+            }
+        }
+        let ch = inner[i..].chars().next().unwrap();
+        if text_brace_depth > 0 {
+            if ch == '{' && !is_escaped_byte(bytes, i) {
+                text_brace_depth += 1;
+            } else if ch == '}' && !is_escaped_byte(bytes, i) {
+                text_brace_depth -= 1;
+            } else if matches!(ch, '。' | '！' | '？') {
+                return false;
+            }
+        } else {
+            let is_cjk = matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF);
+            let is_cn_sentence_punct = matches!(
+                ch,
+                '。' | '！' | '？' | '，' | '；' | '、' | '：' | '“' | '”' | '‘' | '’' | '（' | '）' | '《' | '》' | '「' | '」'
+            );
+            if is_cjk || is_cn_sentence_punct {
+                return false;
+            }
+        }
+        i += ch.len_utf8();
+    }
+    text_brace_depth == 0
+}
+
+/// 检查文本中是否包含至少一段合法的单行行内 LaTeX 公式（`$...$`）
+pub fn contains_inline_latex(text: &str) -> bool {
+    if !text.contains('$') {
+        return false;
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find('$') {
+        let abs = pos + rel;
+        if find_inline_latex_end(text, abs).is_some() {
+            return true;
+        }
+        pos = abs + 1;
+    }
+    false
+}
+
+/// 若 `dollar_pos` 指向单行行内 LaTeX 公式（`$...$`）的起始 `$`，返回闭 `$` 之后的字节偏移；
+/// 严格遵循行内数学边界规则（排除双美元 `$$`、首尾贴空格、闭 `$` 后紧跟数字的美元价格如 `$5 到 $10` 以及跨行或跨中文短语）
+pub fn find_inline_latex_end(text: &str, dollar_pos: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if dollar_pos >= bytes.len() || bytes[dollar_pos] != b'$' {
+        return None;
+    }
+    if is_escaped_byte(bytes, dollar_pos) {
+        return None;
+    }
+    if dollar_pos > 0 && bytes[dollar_pos - 1] == b'$' {
+        return None;
+    }
+    if dollar_pos + 1 >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[dollar_pos + 1], b'$' | b' ' | b'\t' | b'\n' | b'\r') {
+        return None;
+    }
+
+    let mut i = dollar_pos + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'$' && !is_escaped_byte(bytes, i) {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                return None;
+            }
+            if matches!(bytes[i - 1], b' ' | b'\t') {
+                return None;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                return None;
+            }
+            let inner = &text[dollar_pos + 1..i];
+            return is_valid_inline_latex_inner(inner).then_some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 在紧随 `<` 之后的同一行切片中查找配对闭合 `>`，返回 `(匹配 `>` 的字节偏移, 内部是否包含嵌套 `<`)`；
+/// 扫描时自动整块跳过合法行内 LaTeX（`$...$`），确保 `$x < y$` 与 `$y > 0$` 绝不被误判为嵌套或提前闭合的语调界符
+pub fn find_balanced_angle_close(after_lt: &str) -> Option<(usize, bool)> {
+    let bytes = after_lt.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 1usize;
+    let mut saw_nested = false;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if let Some(latex_end) = find_inline_latex_end(after_lt, i) {
+                i = latex_end;
+                continue;
+            }
+        }
+        let ch = after_lt[i..].chars().next().unwrap();
+        match ch {
+            '\n' | '\r' => return None,
+            '<' => {
+                depth += 1;
+                saw_nested = true;
+            }
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((i, saw_nested));
+                }
+            }
+            _ => {}
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
 fn map_text_outside_voice_tags_impl<F>(text: &str, f: &mut F, out: &mut String)
 where
     F: FnMut(&str) -> String,
 {
-    if !text.contains('【') {
+    if !text.contains('【') && !text.contains('$') {
         out.push_str(&f(text));
         return;
     }
@@ -511,10 +677,37 @@ where
     let mut seg_start = 0;
     while pos < text.len() {
         let rest = &text[pos..];
-        let Some(rel_open) = rest.find('【') else {
-            break;
+        let next_bracket = rest.find('【').map(|r| pos + r);
+        let next_dollar = rest.find('$').map(|r| pos + r);
+
+        let (is_dollar, hit_abs) = match (next_bracket, next_dollar) {
+            (Some(b), Some(d)) => {
+                if d < b {
+                    (true, d)
+                } else {
+                    (false, b)
+                }
+            }
+            (Some(b), None) => (false, b),
+            (None, Some(d)) => (true, d),
+            (None, None) => break,
         };
-        let open_abs = pos + rel_open;
+
+        if is_dollar {
+            if let Some(latex_end) = find_inline_latex_end(text, hit_abs) {
+                if hit_abs > seg_start {
+                    out.push_str(&f(&text[seg_start..hit_abs]));
+                }
+                out.push_str(&text[hit_abs..latex_end]);
+                pos = latex_end;
+                seg_start = pos;
+                continue;
+            }
+            pos = hit_abs + 1;
+            continue;
+        }
+
+        let open_abs = hit_abs;
         let after_open_idx = open_abs + '【'.len_utf8();
         let after_open = &text[after_open_idx..];
 
@@ -527,12 +720,12 @@ where
                 }
                 out.push_str(&text[open_abs..bracket_end]);
 
-                // 若紧跟合法的轻量语调包裹 `<分句>`，保留外层 `<` 与 `>`，仅对内部真实口述正文递归执行文本规整
+                // 若紧跟合法的轻量语调包裹 `<分句>`，保留外层 `<` 与 `>`，仅对内部非 LaTeX 真实口述正文递归执行文本规整
                 let after_bracket = &text[bracket_end..];
                 if let Some(after_lt) = after_bracket.strip_prefix('<') {
-                    if let Some(rel_gt) = after_lt.find('>') {
-                        let inner = &after_lt[..rel_gt];
-                        if !inner.contains('<') && !inner.contains('\n') && !inner.contains('\r') {
+                    if let Some((rel_gt, saw_nested)) = find_balanced_angle_close(after_lt) {
+                        if !saw_nested {
+                            let inner = &after_lt[..rel_gt];
                             out.push('<');
                             map_text_outside_voice_tags_impl(inner, f, out);
                             out.push('>');
@@ -555,12 +748,13 @@ where
     }
 }
 
-/// 仅对轻量双轨标注（`【动作】` 与 `【语调】<……>`）的标签名与外层界符之外的真实正文执行变换，绝不改动方括号标签内部字符
+/// 仅对轻量双轨标注（`【动作】` 与 `【语调】<……>`）与行内 LaTeX（`$...$`）同级受保护区间之外的真实正文执行变换，
+/// 绝不改动方括号标签名、外层语调界符或行内数学公式内部字符
 pub fn map_text_outside_voice_tags<F>(text: &str, mut f: F) -> String
 where
     F: FnMut(&str) -> String,
 {
-    if !text.contains('【') {
+    if !text.contains('【') && !text.contains('$') {
         return f(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -1073,5 +1267,32 @@ mod tests {
             out,
             "【深吸一口气】行，【质疑升调】<用 GitHub 测240 Hz，【叹气】，结果还行？>"
         );
+
+        // 3. 验证行内 LaTeX `$...$` 与 `【……】` 同级受保护：跳过内部数字/词表/尖括号干扰，同时不误把双美元价格当成公式
+        let with_latex = "【质疑升调】<如果 $x < y$ 且 $y > 0$，并且 $\\text{github} = 2024$，那用 github 测二百四十赫兹对吗？>";
+        let out_latex = map_text_outside_voice_tags(with_latex, |seg| {
+            let lex = apply_offline_lexicon(seg, &[], &HashMap::new());
+            normalize_chinese_numbers(&lex)
+        });
+        assert_eq!(
+            out_latex,
+            "【质疑升调】<如果 $x < y$ 且 $y > 0$，并且 $\\text{github} = 2024$，那用 GitHub 测240 Hz对吗？>"
+        );
+
+        // 4. 双美元价格 `$5 ... $10` 不被误识别为行内 LaTeX，中间正常正文仍照常规整
+        let price = "花了$5在github买了二百四十赫兹设备，又花了$10";
+        let out_price = map_text_outside_voice_tags(price, |seg| {
+            let lex = apply_offline_lexicon(seg, &[], &HashMap::new());
+            normalize_chinese_numbers(&lex)
+        });
+        assert_eq!(out_price, "花了$5在GitHub买了240 Hz设备，又花了$10");
+
+        // 5. 回归重要-1：未闭合 `\text{`、被转义 `\\text{中文}` 以及含控制字符的公式一律不被识别为合法保护区
+        assert_eq!(find_inline_latex_end("$\\text{总和 = x + y$", 0), None);
+        assert_eq!(find_inline_latex_end("$a \\\\text{中文}$", 0), None);
+        assert_eq!(find_inline_latex_end("$\x0crac{1}{2}$", 0), None);
+        assert!(find_inline_latex_end("$\\textrm{总和} = 0$", 0).is_some());
+        assert!(contains_inline_latex("算一下 $x^2 + y^2 = r^2$"));
+        assert!(!contains_inline_latex("花了$5买了$10"));
     }
 }

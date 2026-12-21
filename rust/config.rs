@@ -1,7 +1,7 @@
 //! 流语全局配置模型与原子化 TOML 持久化管理。
 //!
 //! 完全兼容现有 %LOCALAPPDATA%/Liuyu/config.toml（保留用户已配置的 API Key、常用词与 AI 环境清单），
-//! 并支持从旧版平滑迁移到 v10（纯本地千问 0.6B 极速底模、单份统一热词表、以及云端听音微校对、语境单位与轻量双轨标注）。
+//! 并支持从旧版平滑迁移到 v11（纯本地千问 0.6B 极速底模、单份统一热词表，以及云端听音微校对、语境单位、AI 环境语义 LaTeX 与轻量双轨标注）。
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
-pub const CONFIG_VERSION_CURRENT: u32 = 10;
+pub const CONFIG_VERSION_CURRENT: u32 = 11;
 
 /// Gemini 密钥实际来源（仅在运行期解析，环境变量值绝不写回配置文件）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +440,9 @@ pub struct LiuyuConfig {
     /// 按实际语义语境智能切换科技与物理单位（生效时跳过本地机械单位正则，离线自动回退本地安全规则）
     #[serde(default = "default_true")]
     pub cloud_audio_semantic_units: bool,
+    /// 在非终端的 AI 环境下，按语义将明确口述的数学分式、符号与公式转为单行行内 LaTeX（`$...$`），日常口语保持自然中文
+    #[serde(default = "default_true")]
+    pub cloud_audio_semantic_latex: bool,
     /// 轻量双轨声学与语调标注：有表达意图的独立声学分句（【深吸一口气】、【叹气】）与明显影响语义的语调包裹（【……】<……>）
     #[serde(default = "default_true")]
     pub cloud_audio_emotion_tags: bool,
@@ -543,6 +546,7 @@ impl Default for LiuyuConfig {
             cloud_audio_enhance_enabled: true,
             cloud_audio_proofread: true,
             cloud_audio_semantic_units: true,
+            cloud_audio_semantic_latex: true,
             cloud_audio_emotion_tags: true,
             cloud_audio_emotion_in_daily: false,
             cloud_audio_timeout_seconds: default_cloud_audio_timeout(),
@@ -648,7 +652,7 @@ pub fn get_config_path() -> PathBuf {
     get_app_data_dir().join("config.toml")
 }
 
-/// 线程安全的 TOML 配置读写器（支持旧版 v1～v9 平滑升级至 v10 与临时文件原子替换）
+/// 线程安全的 TOML 配置读写器（支持旧版 v1～v10 平滑升级至 v11 与临时文件原子替换）
 pub struct ConfigManager {
     path: PathBuf,
     inner: RwLock<LiuyuConfig>,
@@ -810,10 +814,10 @@ impl ConfigManager {
                 }
                 migrated = true;
             }
-            if ver < CONFIG_VERSION_CURRENT {
+            if ver < 10 {
                 // v10：回归纯粹本地千问 0.6B 底模，移除冗余的纯 Gemini 直出与 1.7B 双规格字段；
                 // 将旧版 gemini_hotwords 中的自定义词无损合并进统一 hotwords，避免丢失用户词条
-                table.insert("config_version".into(), (CONFIG_VERSION_CURRENT as i64).into());
+                table.insert("config_version".into(), 10i64.into());
                 let mut merged_hw: Vec<String> = table
                     .get("hotwords")
                     .and_then(|v| v.as_array())
@@ -869,6 +873,14 @@ impl ConfigManager {
                 table
                     .entry("cloud_audio_timeout_seconds")
                     .or_insert_with(|| (default_cloud_audio_timeout() as f64).into());
+                migrated = true;
+            }
+            if ver < CONFIG_VERSION_CURRENT {
+                // v11：新增 AI 环境（默认排除纯终端）语义 LaTeX 公式独立开关，无损保留全部既有偏好
+                table.insert("config_version".into(), (CONFIG_VERSION_CURRENT as i64).into());
+                table
+                    .entry("cloud_audio_semantic_latex")
+                    .or_insert_with(|| true.into());
                 migrated = true;
             }
         }
@@ -1076,6 +1088,7 @@ gemini_stt_api_key = ""
         assert!(cfg.cloud_audio_enhance_enabled);
         assert!(cfg.cloud_audio_proofread);
         assert!(cfg.cloud_audio_semantic_units);
+        assert!(cfg.cloud_audio_semantic_latex);
         assert!(cfg.cloud_audio_emotion_tags);
         assert!(!cfg.cloud_audio_emotion_in_daily);
         assert_eq!(
@@ -1091,6 +1104,37 @@ gemini_stt_api_key = ""
         assert!(!saved.contains("stt_engine"));
         assert!(!saved.contains("qwen_model_variant"));
         assert!(!saved.contains("gemini_hotwords"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v10_to_v11_adds_semantic_latex_preserving_existing_prefs() {
+        let dir = std::env::temp_dir().join(format!(
+            "liuyu_cfg_v10_v11_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let old_toml = r#"
+config_version = 10
+cloud_audio_enhance_enabled = true
+cloud_audio_proofread = true
+cloud_audio_semantic_units = false
+cloud_audio_emotion_tags = false
+hotwords = ["流语"]
+"#;
+        fs::write(&path, old_toml).unwrap();
+
+        let mgr = ConfigManager::new(Some(path.clone()));
+        let cfg = mgr.get();
+        assert_eq!(cfg.config_version, CONFIG_VERSION_CURRENT);
+        assert!(cfg.cloud_audio_proofread);
+        assert!(!cfg.cloud_audio_semantic_units);
+        assert!(!cfg.cloud_audio_emotion_tags);
+        assert!(cfg.cloud_audio_semantic_latex);
+        assert_eq!(cfg.hotwords, vec!["流语".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -65,21 +65,6 @@ use windows::Win32::UI::Accessibility::{
 #[cfg(windows)]
 const CF_UNICODETEXT: u32 = 13;
 
-/// 已知命令行终端进程列表：焦点即便在 UIA 中上报为 Pane/Window 也始终视为典型可输入目标
-const TERMINAL_PROCESSES: &[&str] = &[
-    "windowsterminal.exe",
-    "wt.exe",
-    "cmd.exe",
-    "powershell.exe",
-    "pwsh.exe",
-    "conhost.exe",
-    "wezterm-gui.exe",
-    "alacritty.exe",
-    "mintty.exe",
-    "kitty.exe",
-    "hyper.exe",
-];
-
 /// 明确不具备文本输入能力的 Windows 桌面与系统壳顶级窗口类名（若检测到 F2 重命名编辑框则放行）
 const SHELL_NON_INPUT_CLASSES: &[&str] = &[
     "progman",
@@ -142,8 +127,7 @@ fn is_shell_container_process(proc_name: &str) -> bool {
 }
 
 fn is_terminal_process(proc_name: &str) -> bool {
-    let low = proc_name.trim().to_ascii_lowercase();
-    TERMINAL_PROCESSES.iter().any(|&p| p == low)
+    crate::context::is_terminal_proc(proc_name)
 }
 
 fn is_classic_edit_class(class_name: &str) -> bool {
